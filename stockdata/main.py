@@ -12,7 +12,6 @@ import plotly.io as pio
 import PyPDF2
 from io import BytesIO
 import pandas as pd
-import sys
 from stock_ratio.stock_name import StockName
 from stock_ratio.overpricedornot import StockOverpriceVerifier
 from stock_ratio.sector_pe_ration import SectorDataFetcher
@@ -368,7 +367,7 @@ class StockAnalysisRunner:
 if __name__ == "__main__":
     stock_symbols = [
         'AAPL',
-        # 'UBER', 'MSFT', 'AMZN', 'TSLA', 'T', 'ABNB', 'MO', 'HOOD', 'SQ', 'LYFT', 'DASH', 'NVDA', 'JPM', 'PG', 'META'
+        'UBER', 'MSFT', 'AMZN', 'TSLA', 'T', 'ABNB', 'MO', 'HOOD', 'SQ', 'LYFT', 'DASH', 'NVDA', 'JPM', 'PG', 'META'
     ]  # You can add more stock symbols if needed.
     runner = StockAnalysisRunner(stock_symbols)
     runner.run()

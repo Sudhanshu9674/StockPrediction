@@ -3,7 +3,7 @@ import requests
 from bs4 import BeautifulSoup
 import re
 from tenacity import retry, stop_after_attempt, wait_fixed
-from stock_ratio.stock_name import StockName
+from .stock_name import StockName
 
 class PERatioGenerator:
     def __init__(self, stock_symbols):

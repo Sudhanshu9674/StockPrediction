@@ -75,9 +75,9 @@ class SectorDataFetcher:
         logger.error(f'Failed to retrieve stock sector ratio for stock symbol: {stock_symbol}')
         return None
 
-# Example usage:
-if __name__ == "__main__":
-    stock_name = 'AAPL'
-    sector_fetcher = SectorDataFetcher()
-    sector_ratio = sector_fetcher.stock_sector_ratio(stock_name)
-    print(f"The P/E ratio for {stock_name} is {sector_ratio}")
+# # Example usage:
+# if __name__ == "__main__":
+#     stock_name = 'AAPL'
+#     sector_fetcher = SectorDataFetcher()
+#     sector_ratio = sector_fetcher.stock_sector_ratio(stock_name)
+#     print(f"The P/E ratio for {stock_name} is {sector_ratio}")
