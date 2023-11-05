@@ -21,7 +21,7 @@ from stock_ratio.stock_pe_ratio import PERatioGenerator
 class StockAnalysisRunner:
     def __init__(self, stock_symbols):
         self.stock_symbols = stock_symbols
-        self.FILEPATH_PDF = r"C:\Users\mourn\PycharmProjects\DataScienceLearning\sock_data\pdf_gen"
+        self.FILEPATH_PDF = r"C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\pdf_gen"
         self.pdf_paths = []
 
     # Get stock data for a symbol for the last 5 years
@@ -47,7 +47,7 @@ class StockAnalysisRunner:
         pdf.output(filename)
 
     def save_plotly_fig_to_pdf(self, fig, stock_symbol):
-        output_path = fr"C:\Users\mourn\PycharmProjects\DataScienceLearning\sock_data\pdf_gen\{stock_symbol}_figure.pdf"
+        output_path = fr"C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\pdf_gen\{stock_symbol}_figure.pdf"
         buf = BytesIO()
         pio.write_image(fig, buf, format='pdf')
         buf.seek(0)
