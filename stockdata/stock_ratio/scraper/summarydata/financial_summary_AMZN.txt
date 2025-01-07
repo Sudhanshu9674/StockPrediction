@@ -1,0 +1,4 @@
+Declining revenue with a growth rate of nan%.
+Low gross profit margin, which may indicate high costs.
+High P/E ratio, which could suggest overvaluation.
+PEG ratio suggests growth is priced in.
