@@ -11,7 +11,7 @@ def get_financial_data_by_ticker(ticker):
     :return: Gross profit and revenue as a JSON object
     """
     url = f"https://stockanalysis.com/stocks/{ticker}/statistics/"
-
+    print('URL: ', url)
     try:
         # Send a GET request to the URL
         response = requests.get(url)

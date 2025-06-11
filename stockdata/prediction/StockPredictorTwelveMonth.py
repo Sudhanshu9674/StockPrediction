@@ -94,15 +94,20 @@ class StockPredictorTwelveMonth:
         percentage_changes = []
         for index, row in final_df.iterrows():
             current_price = row['Current Price']
-            last_forecasted_price = row[months[-1]]  # Last month forecasted price
+            last_forecasted_price = row[months[-1]]
+
+            if isinstance(current_price, pd.Series):
+                current_price = current_price.iloc[0]
+            if isinstance(last_forecasted_price, pd.Series):
+                last_forecasted_price = last_forecasted_price.iloc[0]
+
             if pd.notna(current_price) and pd.notna(last_forecasted_price):
                 percentage_change = ((last_forecasted_price - current_price) / current_price) * 100
                 percentage_changes.append(round(percentage_change, 2))
             else:
                 percentage_changes.append(None)
-        final_df['Percent'] = percentage_changes
 
-        # Sort by percentage change in descending order
+        final_df['Percent'] = percentage_changes
         final_df = final_df.sort_values(by='Percent', ascending=False, na_position='last')
         final_df['Percent'] = [f"{x}%" if x is not None else None for x in final_df['Percent']]
 

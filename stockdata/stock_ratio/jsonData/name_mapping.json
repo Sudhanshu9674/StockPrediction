@@ -1,9 +1,10 @@
 {
     "Walmart Inc": "walmart",
-    "Brookfield Infrastructure Partners L.P": "brookfield-infrastructure-partners",
-    "Brookfield Renewable Partners L.P": "brookfield-renewable-partners",
+    "Berkshire Hathaway Inc. New": "berkshire-hathaway",
+    "Brookfield Renewable Partners L.P. Limited Partnership Units": "brookfield-renewable-partners",
+    "Brookfield Infrastructure Partners LP Limited Partnership Units": "brookfield-infrastructure-partners",
     "Toyota Motor Corporation": "toyota",
-    "Merck & Co., Inc": "merck",
+    "Merck & Company, Inc": "merck",
     "Eli Lilly and Company": "eli-lilly",
     "Wells Fargo & Company": "wells-fargo",
     "United Parcel Service, Inc": "ups",
@@ -21,5 +22,10 @@
     "Chubb Limited": "chubb",
     "Deere & Company": "deere-company",
     "Ford Motor Company": "ford",
-    "Roper Technologies, Inc": "roper-technologies"
+    "Roper Technologies, Inc": "roper-technologies",
+    "The Hartford Insurance Group, Inc": "the-hartford",
+    "Super Micro Computer, Inc": "supermicro",
+    "Arm Holdings plc": "arm-holdings",
+    "JP Morgan Chase & Co": "jp-morgan-chase",
+    "Coinbase Global, Inc": "coinbase"
 }

@@ -85,7 +85,7 @@ class StockName:
         return None
 
 # # Example usage:
-# symbol = 'PLD'
+# symbol = 'BIP'
 # stock_name = StockName.get_stock_name(symbol)
 # # Uncomment below to print the stock name
-# # print(f'The stock name for symbol \"{symbol}\" is: {stock_name}')
+# print(f'The stock name for symbol \"{symbol}\" is: {stock_name}')

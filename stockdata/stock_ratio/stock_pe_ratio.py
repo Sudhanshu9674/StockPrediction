@@ -114,13 +114,13 @@ class PERatioGenerator:
             print(f"Error generating EPS for {stock_symbol}: {e}")
             return "Error"
 
-#
+
 # # Example usage
 # if __name__ == "__main__":
 #     # Path to the JSON file
 #     mapping_file = r'C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\stock_ratio\jsonData\name_mapping.json'
 #     generator = PERatioGenerator(stock_symbols=[], name_mapping_file=mapping_file)
-#     stock_symbol = 'LOW'
+#     stock_symbol = 'BIP'
 #     eps = generator.eps_generator(stock_symbol)
 #     pe_ratio = generator.pe_ratio_generator(stock_symbol)
 #     print(f'{stock_symbol} - EPS: {eps}, P/E Ratio: {pe_ratio}')

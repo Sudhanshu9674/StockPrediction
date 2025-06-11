@@ -167,11 +167,18 @@ class StockAnalysisRunner:
             yearly_data = {}
             for i in range(4):  # Include current and last 3 years
                 year = current_year - i
-                year_data = stock_data.loc[str(year)]
-                yearly_data[year] = {
-                    "high": year_data['High'].max(),
-                    "low": year_data['Low'].min()
-                }
+                try:
+                    if str(year) in stock_data.index:
+                        year_data = stock_data.loc[str(year)]
+                        yearly_data[year] = {
+                            "high": year_data['High'].max(),
+                            "low": year_data['Low'].min()
+                        }
+                    else:
+                        print(f"No data for {stock_symbol} for year {year}")
+                except Exception as e:
+                    print(f"Error processing {stock_symbol} for year {year}: {e}")
+                    continue
 
             # Output yearly high/low differences
             for year, data in yearly_data.items():
@@ -298,22 +305,24 @@ class StockAnalysisRunner:
 if __name__ == "__main__":
     stock_symbols = [
 
-        'AAPL', 'MSFT',
-        'AMZN', 'GOOGL', 'NVDA',  # Technology
-        'JNJ', 'UNH', 'PFE',  # Healthcare
-        'PG', 'KO', 'WMT',  # Consumer Staples
-        'JPM', 'BRK.B',    # Financial
+        'AAPL',
+        'MSFT','AMZN','GOOGL',
+        'NVDA',  # Technology
+        'JNJ', 'UNH', 'PFE',  # Healthcare (JNJ Best Dividend)
+        'PG', 'KO', 'WMT',  # Consumer Staples (KO and PG Best Dividend)
+        'JPM','BRK-B',    # Financial
         'CAT', 'BA',    # Industrial
         'XOM', 'CVX',   # Energy
-        'NEE', 'DUK',  # Utilities
+        'NEE', 'DUK',  # Utilities (NEE Best Dividend)
         'PLD', 'AMT', 'IRM',   # RealEstate
 
-        'T', 'ARCC', 'BEP', 'NEE', 'JNJ', 'KO', 'BIP', 'CSCO', 'PG', 'PEP',  # Best Dividend
+        'T','ARCC', 'BEP','BIP','CSCO', 'PEP',  # Best Dividend
 
-        'HOOD', 'TSLA', 'ABNB', 'MO', 'LYFT', 'DASH', 'UBER', 'META', 'SHOP',  'HIG', 'INTC', 'TM', 'MRK', 'GD',  # Random
+        'HOOD', 'TSLA', 'ABNB', 'MO', 'LYFT', 'DASH', 'UBER', 'META', 'SHOP',  'HIG', 'INTC', 'TM','MRK','GD', 'NFLX',
 
-        # 'AAPL','MSFT','AMZN','GOOG','TSLA','NVDA','FB','BRK.B','JPM','JNJ','V','WMT','PG','MA','UNH','HD','VZ','DIS','PFE','KO','NFLX','INTC','T','MRK','PEP','ABT','CSCO','ORCL','CMCSA','XOM','BAC','NKE','CVX','CRM','ABBV','MCD','LLY','TMO','MDT','WFC','HON','AMGN','PYPL','BMY','TXN','UPS','UNP','QCOM','SBUX','RTX','LIN','C','IBM','GS','ACN','SPGI','MO','BLK','SCHW','CAT','AMT','ADP','PLD','GOOGL','MS','GE','NEE','AMD','COST','PM','NOW','LOW','BKNG','CHTR'
-        # ,'DHR','TGT','EL','MMC','ADI','SYK','COP','APD','ZTS','CB','AXP','CVS','MU','CL','INTU','DE','PGR','LMT','TMUS','MRNA','MMM','F','SNPS','AON','EQIX','ROP'
+        'SMCI','ARM','CRWD','COIN', # Random
+
+
 
     ]  # You can add more stock symbols if needed.
 
