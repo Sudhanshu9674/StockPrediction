@@ -1,0 +1,84 @@
+email:
+  sender: "anar.rustamov0001@gmail.com"
+  recipient: "anar.rustamov0001@gmail.com"
+  smtp_server: "smtp.gmail.com"
+  smtp_port: 587
+  subject: "Your Stock Analysis Report"
+  body: "Hello, please find your automated stock analysis report attached."
+
+stocks:
+  symbols:
+    # Technology
+    - AAPL
+    - MSFT
+    - AMZN
+    - GOOGL
+    - NVDA
+    - META
+    - TSLA
+    - INTC
+    - CSCO
+    - ORCL
+    - IBM
+    - QCOM
+    - AMD
+    - SHOP
+    - ARM
+    - SMCI
+    - CRWD
+    - COIN
+    # Healthcare
+    - JNJ
+    - UNH
+    - PFE
+    - MRK
+    - ABBV
+    # Consumer Staples
+    - PG
+    - KO
+    - WMT
+    - PEP
+    - MO
+    # Financial
+    - JPM
+    - BRK-B
+    - HIG
+    - HOOD
+    - ARCC
+    # Industrial
+    - CAT
+    - BA
+    - GD
+    # Energy
+    - XOM
+    - CVX
+    # Utilities
+    - NEE
+    - DUK
+    # Real Estate
+    - PLD
+    - AMT
+    - IRM
+    # Dividend / Infrastructure
+    - T
+    - BEP
+    - BIP
+    # Consumer / Transport
+    - ABNB
+    - LYFT
+    - DASH
+    - UBER
+    - NFLX
+    - TM
+
+paths:
+  pdf_output: "stockdata/pdf_gen"
+  name_mapping: "stockdata/stock_ratio/jsonData/name_mapping.json"
+  scraper_data: "stockdata/stock_ratio/scraper"
+  financial_data: "stockdata/stock_ratio/scraper/financial_data_10_23.xlsx"
+  key_statistics: "stockdata/stock_ratio/scraper/key_statistics_10_23.xlsx"
+  log_file: "stockdata/logs/app.log"
+
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"

@@ -1,8 +1,17 @@
 import requests
 from bs4 import BeautifulSoup
 import re
+import sys
+from pathlib import Path
 import yfinance as yf
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from logging_config import get_logger
+
+logger = get_logger(__name__)
+
+_REQUEST_TIMEOUT_SECONDS = 10
 
 class StockName:
     @classmethod
@@ -15,19 +24,29 @@ class StockName:
             """Retries fetching data a specified number of times."""
             for attempt in range(1, retries + 1):
                 try:
-                    # print(f"Attempt {attempt} to fetch data from {source_name}...")
                     return fetch_function()
                 except Exception as e:
-                    print(f"Error on attempt {attempt} from {source_name}: {e}")
+                    logger.warning(
+                        "Error on attempt %s from %s for %s: %s",
+                        attempt,
+                        source_name,
+                        stock_symbol,
+                        e,
+                    )
                     if attempt < retries:
-                        print(f"Retrying in {delay} seconds...")
+                        logger.info(
+                            "Retrying %s for %s in %s seconds.",
+                            source_name,
+                            stock_symbol,
+                            delay,
+                        )
                         time.sleep(delay)
             return None
 
         # Step 1: Fetch stock name from NASDAQ
         def fetch_nasdaq():
             nasdaq_url = f"https://www.nasdaq.com/market-activity/stocks/{stock_symbol.lower()}"
-            response = requests.get(nasdaq_url, headers=headers)
+            response = requests.get(nasdaq_url, headers=headers, timeout=_REQUEST_TIMEOUT_SECONDS)
             response.raise_for_status()
             soup = BeautifulSoup(response.content, 'html.parser')
             # Locate the stock name using the updated class
@@ -45,7 +64,7 @@ class StockName:
         if not stock_name:
             def fetch_yahoo():
                 yahoo_url = f"https://finance.yahoo.com/quote/{stock_symbol}"
-                response = requests.get(yahoo_url, headers=headers)
+                response = requests.get(yahoo_url, headers=headers, timeout=_REQUEST_TIMEOUT_SECONDS)
                 response.raise_for_status()
                 soup = BeautifulSoup(response.content, 'html.parser')
                 stock_name_element = soup.find('h1', class_=re.compile(r'^yf-'))
@@ -77,11 +96,10 @@ class StockName:
         if stock_name:
             stock_name = re.sub(r'\s+(Common Stock|Preferred Stock|Class.*)$', '', stock_name, flags=re.IGNORECASE)  # Remove descriptors
             stock_name = stock_name.rstrip('.')  # Remove any trailing dots
-            # print(f"Stock: {stock_name}")
             return stock_name
 
         # If all methods fail, return None
-        print("Unable to fetch stock name from any source.")
+        logger.warning("Unable to fetch stock name from any source for %s.", stock_symbol)
         return None
 
 # # Example usage:

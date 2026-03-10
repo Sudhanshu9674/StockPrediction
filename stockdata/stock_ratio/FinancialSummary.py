@@ -1,109 +1,194 @@
+"""
+Financial summary analysis module.
+Loads income statement and key statistics data to compute margins,
+growth rates, and valuation metrics. Generates a plain-text summary.
+"""
 import pandas as pd
 import numpy as np
+import sys
+from pathlib import Path
 
-# Define file paths for the input Excel files
-file_path1 = r'C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\stock_ratio\scraper\financial_data_10_23.xlsx'
-file_path2 = r'C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\stock_ratio\scraper\key_statistics_10_23.xlsx'
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from config import PROJECT_ROOT, CONFIG
+from logging_config import get_logger
 
-# Load datasets from Excel files
-df1 = pd.read_excel(file_path1)  # data1
-df2 = pd.read_excel(file_path2)  # data2
+logger = get_logger(__name__)
 
-# Clean and prepare data1
-df1['TTM'] = pd.to_numeric(df1['TTM'].replace({',': ''}, regex=True), errors='coerce')
-df1 = df1.ffill()  # Forward fill any missing values for TTM
-df1_filtered = df1[df1['Breakdown'].isin(['Total Revenue', 'Gross Profit', 'Operating Income', 'Net Income Common Stockholders', 'EBITDA'])].copy()
 
-# Analysis on data1
-df1_filtered['Revenue Growth (%)'] = df1_filtered['TTM'].pct_change() * 100
-df1_filtered['Gross Profit Margin (%)'] = (df1_filtered.loc[df1_filtered['Breakdown'] == 'Gross Profit', 'TTM'].values[0] / df1_filtered.loc[df1_filtered['Breakdown'] == 'Total Revenue', 'TTM'].values[0]) * 100
-df1_filtered['Operating Margin (%)'] = (df1_filtered.loc[df1_filtered['Breakdown'] == 'Operating Income', 'TTM'].values[0] / df1_filtered.loc[df1_filtered['Breakdown'] == 'Total Revenue', 'TTM'].values[0]) * 100
-df1_filtered['Net Income Margin (%)'] = (df1_filtered.loc[df1_filtered['Breakdown'] == 'Net Income Common Stockholders', 'TTM'].values[0] / df1_filtered.loc[df1_filtered['Breakdown'] == 'Total Revenue', 'TTM'].values[0]) * 100
-df1_filtered['EBITDA Margin (%)'] = (df1_filtered.loc[df1_filtered['Breakdown'] == 'EBITDA', 'TTM'].values[0] / df1_filtered.loc[df1_filtered['Breakdown'] == 'Total Revenue', 'TTM'].values[0]) * 100
+class FinancialSummaryAnalyzer:
+    def __init__(self, financial_data_path: Path = None, key_statistics_path: Path = None):
+        self.financial_data_path = financial_data_path or (PROJECT_ROOT / CONFIG["paths"]["financial_data"])
+        self.key_statistics_path = key_statistics_path or (PROJECT_ROOT / CONFIG["paths"]["key_statistics"])
+        self.combined_analysis = None
+        self.trailing_pe = np.nan
+        self.peg_ratio = np.nan
+        self._load_and_analyze()
 
-# Clean and prepare data2
-df2['Current'] = df2['Current'].replace({'T': 'e12', 'B': 'e9'}, regex=True)
-df2['Current'] = pd.to_numeric(df2['Current'].replace({',': ''}, regex=True), errors='coerce')
-df2 = df2.ffill()  # Forward fill missing values
+    def _load_and_analyze(self):
+        # Guard: skip if source files are missing
+        if not Path(self.financial_data_path).exists():
+            logger.warning(f"Financial data file not found: {self.financial_data_path}")
+            return
+        if not Path(self.key_statistics_path).exists():
+            logger.warning(f"Key statistics file not found: {self.key_statistics_path}")
+            return
 
-previous_column = '9/30/2023'  # Use this column as the previous period for comparison
-df2[previous_column] = df2[previous_column].replace({'T': 'e12', 'B': 'e9'}, regex=True)
-df2[previous_column] = pd.to_numeric(df2[previous_column].replace({',': ''}, regex=True), errors='coerce')
+        try:
+            df1 = pd.read_excel(self.financial_data_path)
+            df2 = pd.read_excel(self.key_statistics_path)
+        except Exception as e:
+            logger.error(f"Failed to read Excel files: {e}")
+            return
 
-market_cap_current = df2.loc[df2['Unnamed: 0'] == 'Market Cap', 'Current'].values[0]
-market_cap_previous = df2.loc[df2['Unnamed: 0'] == 'Market Cap', previous_column].values[0]
-enterprise_value_current = df2.loc[df2['Unnamed: 0'] == 'Enterprise Value', 'Current'].values[0]
-enterprise_value_previous = df2.loc[df2['Unnamed: 0'] == 'Enterprise Value', previous_column].values[0]
+        # Clean income statement
+        df1['TTM'] = pd.to_numeric(df1['TTM'].replace({',': ''}, regex=True), errors='coerce')
+        df1 = df1.ffill()
+        metrics = ['Total Revenue', 'Gross Profit', 'Operating Income', 'Net Income Common Stockholders', 'EBITDA']
+        df1_filtered = df1[df1['Breakdown'].isin(metrics)].copy()
+        df1_filtered['Revenue Growth (%)'] = df1_filtered['TTM'].pct_change() * 100
 
-market_cap_growth = ((market_cap_current - market_cap_previous) / market_cap_previous) * 100
-enterprise_value_growth = ((enterprise_value_current - enterprise_value_previous) / enterprise_value_previous) * 100
+        def margin(row_label):
+            row = df1_filtered.loc[df1_filtered['Breakdown'] == row_label, 'TTM']
+            rev = df1_filtered.loc[df1_filtered['Breakdown'] == 'Total Revenue', 'TTM']
+            if row.empty or rev.empty or rev.values[0] == 0:
+                return np.nan
+            return (row.values[0] / rev.values[0]) * 100
 
-trailing_pe = df2.loc[df2['Unnamed: 0'] == 'Trailing P/E', 'Current'].values[0]
-forward_pe = df2.loc[df2['Unnamed: 0'] == 'Forward P/E', 'Current'].values[0]
-peg_ratio = df2.loc[df2['Unnamed: 0'] == 'PEG Ratio (5yr expected)', 'Current'].values[0]
-price_sales = df2.loc[df2['Unnamed: 0'] == 'Price/Sales', 'Current'].values[0]
-price_book = df2.loc[df2['Unnamed: 0'] == 'Price/Book', 'Current'].values[0]
-ev_revenue = df2.loc[df2['Unnamed: 0'] == 'Enterprise Value/Revenue', 'Current'].values[0]
-ev_ebitda = df2.loc[df2['Unnamed: 0'] == 'Enterprise Value/EBITDA', 'Current'].values[0]
+        df1_filtered['Gross Profit Margin (%)'] = margin('Gross Profit')
+        df1_filtered['Operating Margin (%)'] = margin('Operating Income')
+        df1_filtered['Net Income Margin (%)'] = margin('Net Income Common Stockholders')
+        df1_filtered['EBITDA Margin (%)'] = margin('EBITDA')
 
-combined_analysis = pd.DataFrame({
-    'Metric': list(df1_filtered['Breakdown']) + ['Market Cap', 'Enterprise Value', 'Trailing P/E', 'Forward P/E', 'PEG Ratio', 'Price/Sales', 'Price/Book', 'EV/Revenue', 'EV/EBITDA'],
-    'Current Value': list(df1_filtered['TTM']) + [market_cap_current, enterprise_value_current, trailing_pe, forward_pe, peg_ratio, price_sales, price_book, ev_revenue, ev_ebitda],
-    'Revenue Growth (%)': list(df1_filtered['Revenue Growth (%)']) + [np.nan] * 9,
-    'Gross Profit Margin (%)': list(df1_filtered['Gross Profit Margin (%)']) + [np.nan] * 9,
-    'Operating Margin (%)': list(df1_filtered['Operating Margin (%)']) + [np.nan] * 9,
-    'Net Income Margin (%)': list(df1_filtered['Net Income Margin (%)']) + [np.nan] * 9,
-    'EBITDA Margin (%)': list(df1_filtered['EBITDA Margin (%)']) + [np.nan] * 9,
-    'Growth (%)': [np.nan] * len(df1_filtered) + [market_cap_growth, enterprise_value_growth] + [np.nan] * 7,
-    'P/E Difference': [np.nan] * len(df1_filtered) + [trailing_pe - forward_pe] + [np.nan] * 8
-})
+        # Clean key statistics
+        for col in ['Current', df2.columns[1] if len(df2.columns) > 1 else 'Previous']:
+            if col in df2.columns:
+                df2[col] = df2[col].replace({'T': 'e12', 'B': 'e9'}, regex=True)
+                df2[col] = pd.to_numeric(df2[col].replace({',': ''}, regex=True), errors='coerce')
+        df2 = df2.ffill()
 
-# Generate Dynamic Summary
-def generate_summary(df):
-    summary = []
+        def get_val(label, col='Current'):
+            row = df2.loc[df2.iloc[:, 0] == label, col]
+            return row.values[0] if not row.empty else np.nan
 
-    # Revenue Growth
-    revenue_growth = df['Revenue Growth (%)'].iloc[0]  # Total Revenue growth
-    if revenue_growth > 10:
-        summary.append(f"Strong revenue growth of {revenue_growth:.2f}%, indicating expansion.")
-    elif revenue_growth > 0:
-        summary.append(f"Moderate revenue growth of {revenue_growth:.2f}%.")
-    else:
-        summary.append(f"Declining revenue with a growth rate of {revenue_growth:.2f}%.")
+        previous_column = df2.columns[1] if len(df2.columns) > 1 else 'Current'
+        market_cap_c = get_val('Market Cap')
+        market_cap_p = get_val('Market Cap', previous_column)
+        ev_c = get_val('Enterprise Value')
+        ev_p = get_val('Enterprise Value', previous_column)
 
-    # Profit Margins
-    gross_margin = df['Gross Profit Margin (%)'].iloc[1]
-    if gross_margin > 50:
-        summary.append("Excellent gross profit margin, indicating strong cost control.")
-    elif gross_margin > 20:
-        summary.append("Healthy gross profit margin.")
-    else:
-        summary.append("Low gross profit margin, which may indicate high costs.")
+        market_cap_growth = ((market_cap_c - market_cap_p) / market_cap_p) * 100 if market_cap_p and not np.isnan(market_cap_p) else np.nan
+        ev_growth = ((ev_c - ev_p) / ev_p) * 100 if ev_p and not np.isnan(ev_p) else np.nan
 
-    # P/E Ratio
-    if trailing_pe < 15:
-        summary.append("Low P/E ratio, potentially undervalued.")
-    elif trailing_pe > 25:
-        summary.append("High P/E ratio, which could suggest overvaluation.")
-    else:
-        summary.append("P/E ratio is within a reasonable range.")
+        trailing_pe = get_val('Trailing P/E')
+        forward_pe = get_val('Forward P/E')
+        peg_ratio = get_val('PEG Ratio (5yr expected)')
+        price_sales = get_val('Price/Sales')
+        price_book = get_val('Price/Book')
+        ev_revenue = get_val('Enterprise Value/Revenue')
+        ev_ebitda = get_val('Enterprise Value/EBITDA')
 
-    # PEG Ratio
-    if peg_ratio < 1:
-        summary.append("Low PEG ratio, indicating attractive growth potential.")
-    else:
-        summary.append("PEG ratio suggests growth is priced in.")
+        self.trailing_pe = trailing_pe
+        self.peg_ratio = peg_ratio
 
-    return "\n".join(summary)
+        extra_labels = ['Market Cap', 'Enterprise Value', 'Trailing P/E', 'Forward P/E',
+                        'PEG Ratio', 'Price/Sales', 'Price/Book', 'EV/Revenue', 'EV/EBITDA']
+        extra_values = [market_cap_c, ev_c, trailing_pe, forward_pe,
+                        peg_ratio, price_sales, price_book, ev_revenue, ev_ebitda]
 
-dynamic_summary = generate_summary(combined_analysis)
-print("\nDynamic Summary:")
-print(dynamic_summary)
+        pe_diff = (trailing_pe - forward_pe) if (not np.isnan(trailing_pe) and not np.isnan(forward_pe)) else np.nan
 
-# Save to a single CSV file at the specified path
-output_file = r'C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\stock_ratio\scraper\combined_financial_analysis.csv'
-combined_analysis.to_csv(output_file, index=False)
+        self.combined_analysis = pd.DataFrame({
+            'Metric': list(df1_filtered['Breakdown']) + extra_labels,
+            'Current Value': list(df1_filtered['TTM']) + extra_values,
+            'Revenue Growth (%)': list(df1_filtered['Revenue Growth (%)']) + [np.nan] * 9,
+            'Gross Profit Margin (%)': list(df1_filtered['Gross Profit Margin (%)']) + [np.nan] * 9,
+            'Operating Margin (%)': list(df1_filtered['Operating Margin (%)']) + [np.nan] * 9,
+            'Net Income Margin (%)': list(df1_filtered['Net Income Margin (%)']) + [np.nan] * 9,
+            'EBITDA Margin (%)': list(df1_filtered['EBITDA Margin (%)']) + [np.nan] * 9,
+            'Growth (%)': [np.nan] * len(df1_filtered) + [market_cap_growth, ev_growth] + [np.nan] * 7,
+            'P/E Difference': [np.nan] * len(df1_filtered) + [pe_diff] + [np.nan] * 8,
+        })
 
-# Save dynamic summary to a text file for reference
-with open(r'C:\Users\mourn\PycharmProjects\DataScienceLearning\stockdata\stock_ratio\scraper\financial_summary.txt', 'w') as f:
-    f.write(dynamic_summary)
+    def _safe_revenue_growth(self) -> float | None:
+        if self.combined_analysis is None or self.combined_analysis.empty:
+            return None
+        col = self.combined_analysis['Revenue Growth (%)'].dropna()
+        return float(col.iloc[0]) if not col.empty else None
+
+    def _safe_gross_margin(self) -> float | None:
+        if self.combined_analysis is None or self.combined_analysis.empty:
+            return None
+        col = self.combined_analysis['Gross Profit Margin (%)'].dropna()
+        return float(col.iloc[0]) if not col.empty else None
+
+    def generate_summary(self) -> str:
+        if self.combined_analysis is None:
+            return "Financial data not available."
+
+        summary = []
+
+        revenue_growth = self._safe_revenue_growth()
+        if revenue_growth is None:
+            summary.append("Revenue growth data not available.")
+        elif revenue_growth > 10:
+            summary.append(f"Strong revenue growth of {revenue_growth:.2f}%, indicating expansion.")
+        elif revenue_growth > 0:
+            summary.append(f"Moderate revenue growth of {revenue_growth:.2f}%.")
+        else:
+            summary.append(f"Declining revenue with a growth rate of {revenue_growth:.2f}%.")
+
+        gross_margin = self._safe_gross_margin()
+        if gross_margin is None:
+            summary.append("Gross margin data not available.")
+        elif gross_margin > 50:
+            summary.append("Excellent gross profit margin, indicating strong cost control.")
+        elif gross_margin > 20:
+            summary.append("Healthy gross profit margin.")
+        else:
+            summary.append("Low gross profit margin, which may indicate high costs.")
+
+        if pd.isna(self.trailing_pe):
+            summary.append("Trailing P/E not available.")
+        elif self.trailing_pe < 0:
+            summary.append("Negative P/E ratio (company reported a loss).")
+        elif self.trailing_pe < 15:
+            summary.append("Low P/E ratio, potentially undervalued.")
+        elif self.trailing_pe > 25:
+            summary.append("High P/E ratio, which could suggest overvaluation.")
+        else:
+            summary.append("P/E ratio is within a reasonable range.")
+
+        if pd.isna(self.peg_ratio):
+            summary.append("PEG ratio not available.")
+        elif self.peg_ratio < 1:
+            summary.append("Low PEG ratio, indicating attractive growth potential.")
+        else:
+            summary.append("PEG ratio suggests growth is priced in.")
+
+        return "\n".join(summary)
+
+    def save(self, output_dir: Path = None):
+        if self.combined_analysis is None:
+            logger.warning("No financial analysis to save — source files were missing.")
+            return ""
+
+        out = output_dir or (PROJECT_ROOT / CONFIG["paths"]["scraper_data"])
+        out.mkdir(parents=True, exist_ok=True)
+
+        csv_path = out / "combined_financial_analysis.csv"
+        self.combined_analysis.to_csv(csv_path, index=False)
+        logger.info(f"Saved analysis to {csv_path}")
+
+        summary_text = self.generate_summary()
+        txt_path = out / "financial_summary.txt"
+        txt_path.write_text(summary_text)
+        logger.info(f"Saved summary to {txt_path}")
+
+        return summary_text
+
+
+if __name__ == "__main__":
+    analyzer = FinancialSummaryAnalyzer()
+    summary = analyzer.save()
+    print("\nDynamic Summary:")
+    print(summary)
