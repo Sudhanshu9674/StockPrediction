@@ -1,6 +1,7 @@
 """Helpers for selecting and generating the strongest short-term forecast."""
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ from statsmodels.tsa.arima.model import ARIMA
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from prediction.Backtester import StockBacktester
-from prediction.prophet_utils import run_prophet_forecast
+from prediction.prophet_utils import run_prophet_forecast, _fit_prophet, PROPHET_CANDIDATE_CONFIGS
 
 
 def _load_close(ticker: str, period: str) -> pd.Series | None:
@@ -88,9 +89,17 @@ def _forecast_arima_from_close(
 def _forecast_prophet_from_close(
     close: pd.Series,
     days: int,
+    fast: bool = False,
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
-    prophet_result = run_prophet_forecast(close, periods=days, freq="B")
-    forecast_frame = prophet_result["forecast_future"].copy()
+    """Prophet forecast. fast=True skips config selection (baseline only) for ~4x speedup."""
+    if fast:
+        # Skip select_prophet_config which fits Prophet 3-4 times for validation.
+        # Use baseline config directly — single fit instead of up to 5 fits.
+        baseline_params = PROPHET_CANDIDATE_CONFIGS[0]["params"]
+        _, _, forecast_frame = _fit_prophet(close, days, "B", baseline_params)
+    else:
+        prophet_result = run_prophet_forecast(close, periods=days, freq="B")
+        forecast_frame = prophet_result["forecast_future"].copy()
     idx = pd.DatetimeIndex(forecast_frame["ds"].values)
     return (
         pd.Series(forecast_frame["yhat"].values, index=idx).round(2),
@@ -104,13 +113,21 @@ def forecast_auto_best(
     days: int = 30,
     cutoff_days_ago: int = 90,
     arima_order: tuple = (5, 1, 2),
+    close: pd.Series | None = None,
+    fast: bool = True,
 ) -> dict:
     """
     Ensemble: run both ARIMA and Prophet, then blend with volatility-adaptive weights.
     High-volatility stocks → more ARIMA weight (better short-term).
     Low-volatility stocks → more Prophet weight (better trend capture).
+
+    Optimizations (when called from dashboard):
+      - close: pass pre-loaded data to skip redundant Yahoo fetch (~1-2s saved)
+      - fast: skip Prophet config selection, use baseline only (~8-10s saved)
+      - ARIMA + Prophet run in parallel threads (~50% time saved on remainder)
     """
-    close = _load_close(ticker, "max")
+    if close is None:
+        close = _load_close(ticker, "max")
     if close is None or len(close) < max(days, 60):
         return {}
 
@@ -119,28 +136,37 @@ def forecast_auto_best(
     ann_vol = daily_vol * np.sqrt(252)
 
     # Adaptive weights: high vol → ARIMA heavier, low vol → Prophet heavier
-    # At ann_vol=0.30 (typical), weights are 50/50
-    # At ann_vol=0.60 (high vol), ARIMA weight ≈ 0.70
-    # At ann_vol=0.15 (low vol), ARIMA weight ≈ 0.35
     arima_weight = float(np.clip(0.5 + (ann_vol - 0.30) * 0.67, 0.30, 0.70))
     prophet_weight = 1.0 - arima_weight
 
     arima_ok, prophet_ok = False, False
+    fc_a = lo_a = hi_a = None
+    fc_p = lo_p = hi_p = None
 
-    try:
-        fc_a, lo_a, hi_a = _forecast_arima_from_close(close, days, arima_order)
-        arima_ok = True
-    except Exception:
-        fc_a = lo_a = hi_a = None
+    # Run ARIMA and Prophet in parallel
+    def _run_arima():
+        return _forecast_arima_from_close(close, days, arima_order)
 
-    try:
-        fc_p, lo_p, hi_p = _forecast_prophet_from_close(close, days)
-        prophet_ok = True
-    except Exception:
-        fc_p = lo_p = hi_p = None
+    def _run_prophet():
+        return _forecast_prophet_from_close(close, days, fast=fast)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_a = ex.submit(_run_arima)
+        fut_p = ex.submit(_run_prophet)
+
+        try:
+            fc_a, lo_a, hi_a = fut_a.result()
+            arima_ok = True
+        except Exception:
+            pass
+
+        try:
+            fc_p, lo_p, hi_p = fut_p.result()
+            prophet_ok = True
+        except Exception:
+            pass
 
     if arima_ok and prophet_ok:
-        # Align indices
         common_idx = fc_a.index
         forecast = (arima_weight * fc_a + prophet_weight * fc_p.reindex(common_idx, method="nearest")).round(2)
         lower = (arima_weight * lo_a + prophet_weight * lo_p.reindex(common_idx, method="nearest")).round(2)

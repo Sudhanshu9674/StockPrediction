@@ -125,9 +125,12 @@ for sym in TICKERS:
                 z_info = compute_market_z_score(spy_slice)
                 prob_up = apply_gaussian_damper(prob_up, z_info)
 
-            # --- Baseline dampening ---
+            # --- Asymmetric dampening ---
             dist_from_center = abs(prob_up - 0.5)
-            dampen = 0.05 + 0.30 * dist_from_center
+            if prob_up > 0.5:
+                dampen = 0.08 + 0.35 * dist_from_center
+            else:
+                dampen = 0.05 + 0.25 * dist_from_center
             prob_up = prob_up * (1 - dampen) + 0.5 * dampen
             prob_up = float(np.clip(prob_up, 0.01, 0.99))
 
@@ -175,9 +178,14 @@ for sym in TICKERS:
             "Time_s": round(elapsed, 1),
         }
         results.append(row)
+        # Compute debug info for stock overextension
+        _sma200 = float(close_train.rolling(200).mean().iloc[-1]) if len(close_train) >= 200 else 0
+        _stock_dist = (current_price - _sma200) / _sma200 * 100 if _sma200 > 0 else 0
+
         mark = "OK" if dir_correct else "X"
         print(f"  cutoff={cutoff}: {mark} pred={pred_direction} actual={actual_direction} "
-              f"ret={actual_ret:+.1f}% prob_up={prob_up*100:.1f}% CV={cv_acc*100:.1f}% [{elapsed:.1f}s]")
+              f"ret={actual_ret:+.1f}% prob_up={prob_up*100:.1f}% CV={cv_acc*100:.1f}% "
+              f"stock_ext={_stock_dist:+.1f}% [{elapsed:.1f}s]")
 
 df = pd.DataFrame(results)
 if df.empty:

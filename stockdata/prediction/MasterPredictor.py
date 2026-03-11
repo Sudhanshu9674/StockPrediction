@@ -177,13 +177,15 @@ def compute_technical_features(df: pd.DataFrame) -> pd.DataFrame:
 # PHASE 1b: FUNDAMENTAL DATA EXTRACTION
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def compute_fundamental_features(ticker: str) -> dict:
+def compute_fundamental_features(ticker: str, yf_ticker=None) -> dict:
     """
     Extract 25+ fundamental metrics from yfinance.
     Returns a flat dict of features (single row — current snapshot).
+
+    Pass an existing *yf_ticker* (``yf.Ticker``) to avoid a duplicate API call.
     """
     try:
-        t = yf.Ticker(ticker)
+        t = yf_ticker or yf.Ticker(ticker)
         info = t.info or {}
     except Exception:
         return {}
@@ -280,14 +282,16 @@ def compute_fundamental_features(ticker: str) -> dict:
 # PHASE 1c: CASH FLOW & INCOME STATEMENT TRENDS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def compute_financial_trends(ticker: str) -> dict:
+def compute_financial_trends(ticker: str, yf_ticker=None) -> dict:
     """
     Compute multi-year trends from financial statements.
     Returns growth rates and trend signals.
+
+    Pass an existing *yf_ticker* (``yf.Ticker``) to avoid a duplicate API call.
     """
     feat = {}
     try:
-        t = yf.Ticker(ticker)
+        t = yf_ticker or yf.Ticker(ticker)
         fs = t.financials  # annual income statement
         cf = t.cashflow    # annual cash flow
         bs = t.balance_sheet
@@ -591,17 +595,17 @@ def compute_market_z_score(spy_data: pd.DataFrame | None = None) -> dict:
 
     z = (latest_dist - rm) / rs if rs > 0.001 else 0.0
 
-    # Gaussian decay: λ=0.15, only damp when Z > 0 (euphoria)
-    LAMBDA = 0.15
+    # Gaussian decay: λ=0.25, only damp when Z > 0 (euphoria)
+    LAMBDA = 0.25
     z_positive = max(0.0, z)
     decay = float(np.exp(-LAMBDA * z_positive ** 2))
 
-    # Also damp on raw overextension (>10% above SMA200 is stretched regardless of Z)
-    RAW_OVEREXTENSION_THRESHOLD = 0.10  # 10%
+    # Also damp on raw overextension (>7% above SMA200 is stretched regardless of Z)
+    RAW_OVEREXTENSION_THRESHOLD = 0.07  # 7%
     raw_decay = 1.0
     if latest_dist > RAW_OVEREXTENSION_THRESHOLD:
         excess = latest_dist - RAW_OVEREXTENSION_THRESHOLD
-        raw_decay = float(np.exp(-2.0 * excess ** 2))  # steeper decay for raw overextension
+        raw_decay = float(np.exp(-4.0 * excess ** 2))  # steeper decay for raw overextension
 
     # Use the more aggressive of the two dampers
     final_decay = min(decay, raw_decay)
@@ -616,12 +620,12 @@ def apply_gaussian_damper(prob_up: float, z_info: dict) -> float:
     """
     Pillar 1: Apply Gaussian confidence decay based on market Z-score.
 
-    P_adj = P_raw * decay + 0.5 * (1 - decay)
-    When decay=1.0 (normal market), no change.
-    When decay<1.0 (euphoric market), pull toward 0.5.
+    Only dampens UP predictions (prob_up > 0.5). DOWN predictions are
+    preserved because the damper detects euphoria/overextension — it should
+    reduce UP confidence, not weaken correct bearish signals.
     """
     decay = z_info.get("gaussian_decay", 1.0)
-    if decay >= 0.999:
+    if decay >= 0.999 or prob_up <= 0.5:
         return prob_up
     # Blend toward 0.5 (uncertainty) proportional to how much we decay
     adjusted = prob_up * decay + 0.5 * (1.0 - decay)
@@ -707,6 +711,7 @@ def apply_forensic_gate(
     # If impairment pushed us below 0.50, flip to DOWN
     new_direction = "UP" if adjusted >= 0.50 else "DOWN"
     return adjusted, new_direction, True
+
 
 
 def _compute_rolling_regime_features(close: pd.Series) -> pd.DataFrame:
@@ -887,13 +892,19 @@ def build_training_dataset(
     ticker: str,
     lookback_years: int = 5,
     forward_days: int = 30,
+    price_data: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.Series]:
     """
     Build feature matrix X and target y for direction classification.
     y = 1 if price went UP over next `forward_days`, else 0.
     Uses walk-forward: features at time t predict direction at t+forward_days.
+
+    If *price_data* is supplied the yfinance fetch is skipped (perf optimisation).
     """
-    data = yf.Ticker(ticker).history(period=f"{lookback_years}y")
+    if price_data is not None:
+        data = price_data
+    else:
+        data = yf.Ticker(ticker).history(period=f"{lookback_years}y")
     if data.empty or len(data) < 300:
         return pd.DataFrame(), pd.Series(dtype=float)
 
@@ -1270,8 +1281,9 @@ class MasterStockPredictor:
             "status": "pending",
         }
 
-        # --- Step 1: Load price data ---
-        data = yf.Ticker(ticker).history(period=f"{self.lookback_years}y")
+        # --- Step 1: Load price data (single fetch, reused everywhere) ---
+        yf_ticker = yf.Ticker(ticker)
+        data = yf_ticker.history(period=f"{self.lookback_years}y")
         if data.empty or len(data) < 120:
             result["status"] = "insufficient_data"
             return result
@@ -1284,11 +1296,14 @@ class MasterStockPredictor:
         # --- Step 2: Train direction model (with caching) ---
         cached = self._model_cache.get(ticker)
         if cached is not None:
-            model_info, cv_accuracy, feat_imp, cached_columns = cached
+            model_info, cv_accuracy, feat_imp, cached_columns, cached_fill_vals = cached
             logger.info(f"Using cached direction model for {ticker} (CV {cv_accuracy*100:.1f}%)")
         else:
             logger.info(f"Building features for {ticker}...")
-            X, y = build_training_dataset(ticker, self.lookback_years, self.forecast_days)
+            X, y = build_training_dataset(
+                ticker, self.lookback_years, self.forecast_days,
+                price_data=data,  # reuse already-fetched data
+            )
             if X.empty:
                 result["status"] = "feature_build_failed"
                 return result
@@ -1304,7 +1319,14 @@ class MasterStockPredictor:
 
             # Use the selected (post-feature-selection) columns, not the full set
             cached_columns = pd.Index(selected_cols) if selected_cols else X.columns
-            self._model_cache[ticker] = (model_info, cv_accuracy, feat_imp, cached_columns)
+
+            # Pre-compute fill values from training features so we never need
+            # to call build_feature_frame a second time.
+            cached_fill_vals = X.reindex(columns=cached_columns).median(numeric_only=True)
+
+            self._model_cache[ticker] = (
+                model_info, cv_accuracy, feat_imp, cached_columns, cached_fill_vals,
+            )
 
         if len(model_info) == 4:
             model, scaler, direction_threshold, calibrator = model_info
@@ -1322,10 +1344,8 @@ class MasterStockPredictor:
 
         # --- Step 3: Predict current direction ---
         # Build features from the true latest market row, not the last labeled training sample.
-        # When using cache, X may not be defined — use cached_columns & build fresh fill values
         feature_cols = cached_columns
-        all_features = build_feature_frame(data)
-        fill_vals = all_features.reindex(columns=feature_cols).median(numeric_only=True)
+        fill_vals = cached_fill_vals
         latest_features = build_latest_feature_row(
             data,
             feature_cols,
@@ -1352,14 +1372,23 @@ class MasterStockPredictor:
         # COMPOSITE RISK ENGINE — 3-Pillar Decision Framework
         # ═══════════════════════════════════════════════════════════════
 
+        # --- Fetch SPY once for all market-level checks ---
+        try:
+            spy_data = yf.Ticker("SPY").history(period="3y")
+        except Exception:
+            spy_data = None
+
         # --- Pillar 1: Gaussian Confidence Damper (Market Entropy) ---
-        z_info = compute_market_z_score()
+        z_info = compute_market_z_score(spy_data)
         prob_up = apply_gaussian_damper(prob_up, z_info)
         result["market_z_score"] = z_info
 
-        # --- Baseline dampening (conservative shrinkage toward 0.5) ---
+        # --- Asymmetric dampening (UP dampened harder than DOWN) ---
         dist_from_center = abs(prob_up - 0.5)
-        dampen = 0.05 + 0.30 * dist_from_center
+        if prob_up > 0.5:
+            dampen = 0.08 + 0.35 * dist_from_center
+        else:
+            dampen = 0.05 + 0.25 * dist_from_center
         prob_up = prob_up * (1 - dampen) + 0.5 * dampen
         prob_up = float(np.clip(prob_up, 0.01, 0.99))
 
@@ -1369,7 +1398,7 @@ class MasterStockPredictor:
         result["model_direction"] = model_direction
 
         # --- Pillar 2: Forensic Integrity Gate (Piotroski F-Score) ---
-        fund = compute_fundamental_features(ticker)
+        fund = compute_fundamental_features(ticker, yf_ticker=yf_ticker)
         piotroski_f = fund.get('Piotroski_F', 7)  # default healthy
         prob_up, model_direction, was_impaired = apply_forensic_gate(
             prob_up, model_direction, piotroski_f
@@ -1394,7 +1423,7 @@ class MasterStockPredictor:
             prob_up = 1.0 - prob_up  # invert
 
         # --- Market Health Veto (legacy, still useful for extreme bearish) ---
-        market_health = compute_market_health()
+        market_health = compute_market_health(spy_data)
         vetoed_direction, vetoed_prob_up, was_vetoed = apply_market_health_veto(
             model_direction, prob_up, market_health
         )
@@ -1493,7 +1522,7 @@ class MasterStockPredictor:
         # --- Step 6: Fundamental context ---
         # 'fund' already loaded in Pillar 2 (Forensic Gate) — reuse it
         logger.info(f"Loading financial trends for {ticker}...")
-        trends = compute_financial_trends(ticker)
+        trends = compute_financial_trends(ticker, yf_ticker=yf_ticker)
         result["fundamentals"] = fund
         result["financial_trends"] = trends
 
