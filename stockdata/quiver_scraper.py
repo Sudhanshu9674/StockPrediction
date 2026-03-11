@@ -1,8 +1,11 @@
 """
-QuiverQuant web scraper — congressional trading activity.
+QuiverQuant web scraper — congressional and insider trading activity.
 
-Scrapes https://www.quiverquant.com/congresstrading/stock/{TICKER}
-to show which politicians bought or sold a stock and when.
+Scrapes congressional trades from:
+  https://www.quiverquant.com/congresstrading/stock/{TICKER}
+
+Scrapes insider trades from:
+  https://www.quiverquant.com/_get_ticker_insiders/{TICKER}/
 
 Credentials are loaded from environment variables:
   QUIVER_USERNAME
@@ -63,6 +66,18 @@ def _extract_labeled_value(text: str, start_label: str, end_label: str | None = 
         pattern = rf"{re.escape(start_label)}:\s*(.*)$"
     match = re.search(pattern, text)
     return _clean(match.group(1)) if match else ""
+
+
+def _coerce_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_int(value):
+    number = _coerce_float(value)
+    return int(number) if number is not None else None
 
 
 def _get_quiver_credentials() -> tuple[str, str]:
@@ -161,6 +176,23 @@ class QuiverScraper:
     def reset(self):
         """Force re-login on next request."""
         self._session = None
+
+    def _public_json_get(self, url: str) -> dict:
+        response = requests.get(
+            url,
+            headers={
+                **_HEADERS,
+                "Accept": "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+            timeout=20,
+        )
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = json.loads(response.text)
+        return payload if isinstance(payload, dict) else {}
 
     def _parse_politician_metadata(self, politician_raw: str) -> tuple[str, str, str]:
         politician_raw = _clean(politician_raw)
@@ -317,6 +349,45 @@ class QuiverScraper:
         df = df.sort_values("Trade Date", ascending=False)
         return df.reset_index(drop=True)
 
+    def _parse_insider_rows(self, ticker: str, insider_rows: list) -> list[dict]:
+        rows = []
+        if not isinstance(insider_rows, list):
+            return rows
+
+        for raw_row in insider_rows:
+            if not isinstance(raw_row, (list, tuple)) or len(raw_row) < 7:
+                continue
+
+            rows.append({
+                "Ticker": ticker,
+                "Insider": _clean(str(raw_row[0])) if raw_row[0] is not None else "",
+                "Transaction": _clean(str(raw_row[1])) if raw_row[1] is not None else "",
+                "Shares": _coerce_int(raw_row[2]) if len(raw_row) > 2 else None,
+                "Price": _coerce_float(raw_row[3]) if len(raw_row) > 3 else None,
+                "Shares Held": _coerce_int(raw_row[4]) if len(raw_row) > 4 else None,
+                "Trade Date": raw_row[5] if len(raw_row) > 5 else None,
+                "Reported": raw_row[6] if len(raw_row) > 6 else None,
+                "Title": _clean(str(raw_row[7])) if len(raw_row) > 7 and raw_row[7] is not None else "",
+                "Shares Change Pct": _coerce_float(raw_row[8]) if len(raw_row) > 8 else None,
+            })
+
+        return rows
+
+    def _finalize_insider_trades(self, rows: list[dict]) -> pd.DataFrame:
+        df = pd.DataFrame(rows)
+        if df.empty:
+            return df
+
+        for numeric_col in ["Shares", "Price", "Shares Held", "Shares Change Pct"]:
+            df[numeric_col] = pd.to_numeric(df[numeric_col], errors="coerce")
+
+        df["Trade Value"] = df["Shares"].fillna(0).mul(df["Price"].fillna(0))
+
+        df["Trade Date"] = pd.to_datetime(df["Trade Date"], errors="coerce")
+        df["Reported"] = pd.to_datetime(df["Reported"], errors="coerce")
+        df = df.sort_values(["Trade Date", "Reported"], ascending=False, na_position="last")
+        return df.reset_index(drop=True)
+
     # ------------------------------------------------------------------
     # Congressional trades
     # ------------------------------------------------------------------
@@ -405,4 +476,89 @@ class QuiverScraper:
                 "Latest Politician": latest.get("Politician", "") if isinstance(latest, pd.Series) else "",
                 "Latest Trade Date": latest.get("Trade Date", None) if isinstance(latest, pd.Series) else None,
             })
+        return pd.DataFrame(rows)
+
+    # ------------------------------------------------------------------
+    # Insider trades
+    # ------------------------------------------------------------------
+
+    def insider_trades(self, ticker: str) -> pd.DataFrame:
+        """
+        Fetch insider trading records for one ticker.
+
+        Returns DataFrame with columns:
+          Ticker, Insider, Transaction, Shares, Price, Shares Held,
+          Trade Date, Reported, Title, Shares Change Pct
+        """
+        url = f"{_BASE}/_get_ticker_insiders/{ticker}/"
+        try:
+            payload = self._public_json_get(url)
+        except Exception as e:
+            logger.error(f"QuiverQuant insider fetch error for {ticker}: {e}")
+            return pd.DataFrame()
+
+        rows = self._parse_insider_rows(ticker, payload.get("insider_trades", []))
+        if rows:
+            return self._finalize_insider_trades(rows)
+
+        logger.warning(f"No insider trading data found for {ticker}.")
+        return pd.DataFrame()
+
+    def insider_buy_sell_pressure(self, tickers: list, days_back: int = 90) -> pd.DataFrame:
+        """
+        Returns one row per ticker with:
+          Ticker, Buys, Sells, buy/sell share totals, buy/sell value totals,
+          Net (B-S), Signal, Latest Insider, Latest Trade Date
+        """
+        since = pd.Timestamp.now() - pd.Timedelta(days=days_back)
+        rows = []
+        for ticker in tickers:
+            df = self.insider_trades(ticker)
+            if df.empty:
+                rows.append({
+                    "Ticker": ticker,
+                    "Buys": 0,
+                    "Sells": 0,
+                    "Buy Shares": 0,
+                    "Sell Shares": 0,
+                    "Net Shares": 0,
+                    "Buy Value": 0.0,
+                    "Sell Value": 0.0,
+                    "Net Value": 0.0,
+                    "Net (B-S)": 0,
+                    "Signal": "No Data",
+                    "Latest Insider": "",
+                    "Latest Trade Date": None,
+                })
+                continue
+
+            recent = df[df["Trade Date"] >= since]
+            buy_rows = recent[recent["Transaction"] == "Purchase"]
+            sell_rows = recent[recent["Transaction"] == "Sale"]
+
+            buys = len(buy_rows)
+            sells = len(sell_rows)
+            buy_shares = buy_rows["Shares"].fillna(0).sum()
+            sell_shares = sell_rows["Shares"].fillna(0).sum()
+            buy_value = buy_rows["Trade Value"].fillna(0).sum()
+            sell_value = sell_rows["Trade Value"].fillna(0).sum()
+            net = buys - sells
+            signal = "BUY PRESSURE" if net > 0 else "SELL PRESSURE" if net < 0 else "NEUTRAL"
+            latest = recent.iloc[0] if not recent.empty else {}
+            rows.append({
+                "Ticker": ticker,
+                "Buys": int(buys),
+                "Sells": int(sells),
+                "Buy Shares": int(buy_shares),
+                "Sell Shares": int(sell_shares),
+                "Net Shares": int(buy_shares - sell_shares),
+                "Buy Value": float(buy_value),
+                "Sell Value": float(sell_value),
+                "Net Value": float(buy_value - sell_value),
+                "Net (B-S)": int(net),
+                "Signal": signal,
+                "Latest Insider": latest.get("Insider", "") if isinstance(latest, pd.Series) else "",
+                "Latest Trade Date": latest.get("Trade Date", None) if isinstance(latest, pd.Series) else None,
+            })
+
         return pd.DataFrame(rows)

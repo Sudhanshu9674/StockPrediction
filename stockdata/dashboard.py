@@ -118,6 +118,7 @@ MONTH_NAMES = ["","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","N
 # -----------------------------------------------------------------------
 tabs = st.tabs([
     "\U0001f4cb Summary",
+    "🏆 Elite Stocks",
     "\U0001f3af Price Targets",
     "\U0001f6d2 Buy Signals",
     "\U0001f4ca Price History",
@@ -128,7 +129,7 @@ tabs = st.tabs([
     "\U0001f4f0 News & Sentiment",
     "\U0001f3db Congress Trades",
 ])
-(tab_summary, tab_targets, tab_buysignal, tab_history,
+(tab_summary, tab_top_stocks, tab_targets, tab_buysignal, tab_history,
  tab_prophet, tab_arima, tab_master, tab_backtest, tab_news, tab_congress) = tabs
 
 
@@ -153,6 +154,38 @@ def load_history(ticker: str, period: str) -> pd.DataFrame:
         return df
     except Exception:
         return pd.DataFrame()
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def get_top_stocks_screen_result(
+    shortlist_predictability_weight: float = 55.0,
+    shortlist_efficiency_weight: float = 45.0,
+    moat_sector_weight: float = 25.0,
+    moat_fcf_weight: float = 35.0,
+    moat_ecosystem_weight: float = 25.0,
+    moat_peg_weight: float = 15.0,
+    final_shortlist_weight: float = 65.0,
+    final_moat_weight: float = 35.0,
+) -> tuple[dict, str]:
+    try:
+        from top_stocks import load_sp500_universe, screen_top_stocks
+
+        universe, source = load_sp500_universe()
+        result = screen_top_stocks(
+            universe,
+            shortlist_predictability_weight=shortlist_predictability_weight,
+            shortlist_efficiency_weight=shortlist_efficiency_weight,
+            moat_sector_weight=moat_sector_weight,
+            moat_fcf_weight=moat_fcf_weight,
+            moat_ecosystem_weight=moat_ecosystem_weight,
+            moat_peg_weight=moat_peg_weight,
+            final_shortlist_weight=final_shortlist_weight,
+            final_moat_weight=final_moat_weight,
+        )
+        result["universe_source"] = source
+        return result, ""
+    except Exception as e:
+        return {}, f"Elite Stocks screen unavailable: {e}"
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -354,6 +387,38 @@ def get_congress_trades(ticker: str, runtime_key: str = "") -> pd.DataFrame:
     return df
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_insider_pressure_result(tickers_tuple: tuple, days_back: int, runtime_key: str) -> tuple[pd.DataFrame, str]:
+    try:
+        from quiver_scraper import QuiverScraper
+
+        return normalize_congress_pressure(
+            QuiverScraper().insider_buy_sell_pressure(list(tickers_tuple), days_back=days_back)
+        ), ""
+    except Exception as e:
+        return pd.DataFrame(), f"QuiverQuant insider data unavailable: {e}"
+
+
+def get_insider_pressure(tickers_tuple: tuple, days_back: int, runtime_key: str = "") -> pd.DataFrame:
+    df, _ = get_insider_pressure_result(tickers_tuple, days_back, runtime_key)
+    return df
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_insider_trades_result(ticker: str, runtime_key: str) -> tuple[pd.DataFrame, str]:
+    try:
+        from quiver_scraper import QuiverScraper
+
+        return QuiverScraper().insider_trades(ticker), ""
+    except Exception as e:
+        return pd.DataFrame(), f"QuiverQuant insider data unavailable for {ticker}: {e}"
+
+
+def get_insider_trades(ticker: str, runtime_key: str = "") -> pd.DataFrame:
+    df, _ = get_insider_trades_result(ticker, runtime_key)
+    return df
+
+
 def get_congress_runtime_key() -> str:
     try:
         from quiver_scraper import get_quiver_cache_key
@@ -463,7 +528,279 @@ with tab_summary:
 
 
 # ======================================================================
-# TAB 2 - PRICE TARGETS
+# TAB 2 - TOP STOCKS
+# ======================================================================
+with tab_top_stocks:
+    try:
+        st.subheader("🏆 Elite Stocks")
+        st.caption(
+            "S&P 500 Elite workflow: efficiency filter → predictability test → institutional moat ranking. "
+            "Uses cached Yahoo Finance fundamentals/statements and a cached S&P 500 universe."
+        )
+        record_resource_urls(YAHOO_FINANCE_URL, "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
+
+        with st.expander("Methodology", expanded=False):
+            st.markdown(
+                "- **Efficiency Filter:** Revenue CAGR ≥ 18%, EPS CAGR ≥ 18%, Rule of 40 ≥ 40%, and ROIC > 15%.\n"
+                "- **Predictability Test:** Quarterly revenue R² ≥ 0.90, positive earnings surprise in at least 6 of the last 8 quarters, plus a low-beta growth signal when available.\n"
+                "- **Institutional Moat Ranking:** Finalists are ranked on sector dominance, FCF quality, ecosystem-style moat signals, and PEG discipline to produce the elite top 10."
+            )
+            st.caption(
+                "Note: moat inputs use financial-data proxies. Sector leadership, FCF quality, ecosystem language in industry labels, "
+                "and PEG valuation discipline are used as institutional-style signals."
+            )
+
+        with st.expander("Elite scoring weights", expanded=False):
+            st.caption("Adjust ranking emphasis. Each weight group is normalized automatically.")
+
+            s1, s2 = st.columns(2)
+            shortlist_predictability_weight = s1.slider(
+                "Shortlist: Predictability",
+                min_value=0,
+                max_value=100,
+                value=55,
+                step=5,
+                key="elite_shortlist_predictability_weight",
+            )
+            shortlist_efficiency_weight = s2.slider(
+                "Shortlist: Efficiency",
+                min_value=0,
+                max_value=100,
+                value=45,
+                step=5,
+                key="elite_shortlist_efficiency_weight",
+            )
+
+            m1, m2 = st.columns(2)
+            moat_sector_weight = m1.slider(
+                "Moat: Sector Dominance",
+                min_value=0,
+                max_value=100,
+                value=25,
+                step=5,
+                key="elite_moat_sector_weight",
+            )
+            moat_fcf_weight = m2.slider(
+                "Moat: FCF Quality",
+                min_value=0,
+                max_value=100,
+                value=35,
+                step=5,
+                key="elite_moat_fcf_weight",
+            )
+
+            m3, m4 = st.columns(2)
+            moat_ecosystem_weight = m3.slider(
+                "Moat: Ecosystem",
+                min_value=0,
+                max_value=100,
+                value=25,
+                step=5,
+                key="elite_moat_ecosystem_weight",
+            )
+            moat_peg_weight = m4.slider(
+                "Moat: PEG Discipline",
+                min_value=0,
+                max_value=100,
+                value=15,
+                step=5,
+                key="elite_moat_peg_weight",
+            )
+
+            f1, f2 = st.columns(2)
+            final_shortlist_weight = f1.slider(
+                "Final Ranking: Shortlist Score",
+                min_value=0,
+                max_value=100,
+                value=65,
+                step=5,
+                key="elite_final_shortlist_weight",
+            )
+            final_moat_weight = f2.slider(
+                "Final Ranking: Moat Score",
+                min_value=0,
+                max_value=100,
+                value=35,
+                step=5,
+                key="elite_final_moat_weight",
+            )
+
+        run_top_stocks = st.checkbox("Run S&P 500 Elite Top Stocks screen", value=False, key="run_top_stocks")
+        if not run_top_stocks:
+            st.info("Enable **Run S&P 500 Elite Top Stocks screen** above.")
+        else:
+            with st.spinner("Screening S&P 500 companies for elite growth, predictability, and moat quality..."):
+                screen_result, screen_error = get_top_stocks_screen_result(
+                    shortlist_predictability_weight=shortlist_predictability_weight,
+                    shortlist_efficiency_weight=shortlist_efficiency_weight,
+                    moat_sector_weight=moat_sector_weight,
+                    moat_fcf_weight=moat_fcf_weight,
+                    moat_ecosystem_weight=moat_ecosystem_weight,
+                    moat_peg_weight=moat_peg_weight,
+                    final_shortlist_weight=final_shortlist_weight,
+                    final_moat_weight=final_moat_weight,
+                )
+
+            if screen_error:
+                st.error(screen_error)
+            else:
+                all_rows = screen_result.get("all_rows", pd.DataFrame())
+                quant_pass = screen_result.get("quant_pass", pd.DataFrame())
+                predictability_pass = screen_result.get("predictability_pass", pd.DataFrame())
+                moat_pool = screen_result.get("moat_pool", pd.DataFrame())
+                top_10 = screen_result.get("top_10", pd.DataFrame())
+                universe_size = int(screen_result.get("universe_size", 0))
+                source = screen_result.get("universe_source", "Unknown source")
+
+                if "fallback" in source.lower():
+                    st.warning(f"S&P 500 list could not be loaded live, so the screen used: **{source}**.")
+                else:
+                    st.success(f"Universe loaded from **{source}**.")
+
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Universe", f"{universe_size:,}")
+                c2.metric("Quant Pass", f"{len(quant_pass):,}")
+                c3.metric("Predictability Pass", f"{len(predictability_pass):,}")
+                c4.metric("Elite Top 10", f"{len(top_10):,}")
+
+                if top_10.empty:
+                    st.warning("No companies passed the current screen. Try refreshing later in case live fundamentals have changed.")
+                else:
+                    display_cols = [
+                        "Ticker", "Company", "Sector", "Revenue CAGR", "EPS CAGR", "Rule of 40",
+                        "ROIC", "Quarterly Revenue R²", "Positive Surprise Quarters", "Beta",
+                        "FCF Yield", "PEG Ratio", "Final Score", "Moat Notes",
+                    ]
+                    top_display = top_10[display_cols].copy()
+                    st.dataframe(
+                        top_display.style.format({
+                            "Revenue CAGR": "{:.1%}",
+                            "EPS CAGR": "{:.1%}",
+                            "Rule of 40": "{:.1%}",
+                            "ROIC": "{:.1%}",
+                            "Quarterly Revenue R²": "{:.3f}",
+                            "Beta": "{:.2f}",
+                            "FCF Yield": "{:.1%}",
+                            "PEG Ratio": "{:.2f}",
+                            "Final Score": "{:.3f}",
+                        }),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                    fig_top = go.Figure()
+                    fig_top.add_trace(
+                        go.Bar(
+                            x=top_10["Ticker"],
+                            y=top_10["Final Score"],
+                            marker_color="#1f77b4",
+                            text=top_10["Final Score"].map(lambda v: f"{v:.2f}" if pd.notna(v) else ""),
+                            textposition="outside",
+                        )
+                    )
+                    fig_top.update_layout(
+                        title="Elite Top Stocks Final Ranking",
+                        height=360,
+                        template="plotly_white",
+                        yaxis_title="Final Score",
+                    )
+                    st.plotly_chart(fig_top, use_container_width=True)
+
+                    matching_selected = [ticker for ticker in selected if ticker in set(top_10["Ticker"])]
+                    if matching_selected:
+                        st.info("Selected stocks that also made the final Elite Stocks list: " + ", ".join(matching_selected))
+
+                with st.expander("Show predictability-approved moat pool"):
+                    if moat_pool.empty:
+                        st.caption("No moat-analysis pool available.")
+                    else:
+                        st.dataframe(
+                            moat_pool[[
+                                "Ticker", "Company", "Sector", "Shortlist Score", "Predictability Score",
+                                "Moat Score", "Sector Dominance Score", "FCF Quality Score",
+                                "Ecosystem Score", "PEG Ratio", "Final Score", "Moat Notes",
+                            ]].style.format({
+                                "Shortlist Score": "{:.3f}",
+                                "Predictability Score": "{:.3f}",
+                                "Moat Score": "{:.3f}",
+                                "Sector Dominance Score": "{:.3f}",
+                                "FCF Quality Score": "{:.3f}",
+                                "Ecosystem Score": "{:.3f}",
+                                "PEG Ratio": "{:.2f}",
+                                "Final Score": "{:.3f}",
+                            }),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                with st.expander("Show all quantitative-screen passers"):
+                    if quant_pass.empty:
+                        st.caption("No companies passed the quantitative screen.")
+                    else:
+                        st.dataframe(
+                            quant_pass[[
+                                "Ticker", "Company", "Sector", "Revenue CAGR", "EPS CAGR",
+                                "Rule of 40", "ROIC", "Quarterly Revenue R²",
+                                "Positive Surprise Quarters", "Shortlist Score",
+                            ]].style.format({
+                                "Revenue CAGR": "{:.1%}",
+                                "EPS CAGR": "{:.1%}",
+                                "Rule of 40": "{:.1%}",
+                                "ROIC": "{:.1%}",
+                                "Quarterly Revenue R²": "{:.3f}",
+                                "Shortlist Score": "{:.3f}",
+                            }),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                with st.expander("Show companies that passed the predictability test"):
+                    if predictability_pass.empty:
+                        st.caption("No companies passed the predictability test.")
+                    else:
+                        st.dataframe(
+                            predictability_pass[[
+                                "Ticker", "Company", "Sector", "Quarterly Revenue R²",
+                                "Positive Surprise Quarters", "Earnings Surprise Std (%)",
+                                "Beta", "Low-Vol Growth", "Predictability Score", "Final Score",
+                            ]].style.format({
+                                "Quarterly Revenue R²": "{:.3f}",
+                                "Earnings Surprise Std (%)": "{:.2f}",
+                                "Beta": "{:.2f}",
+                                "Predictability Score": "{:.3f}",
+                                "Final Score": "{:.3f}",
+                            }),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                with st.expander("Show full screened universe"):
+                    if all_rows.empty:
+                        st.caption("No screen results available.")
+                    else:
+                        st.dataframe(
+                            all_rows[[
+                                "Ticker", "Company", "Sector", "Passed Quant Screen",
+                                "Passed Predictability Test", "Revenue CAGR", "EPS CAGR",
+                                "Rule of 40", "ROIC", "Quarterly Revenue R²", "Final Score",
+                            ]].style.format({
+                                "Revenue CAGR": "{:.1%}",
+                                "EPS CAGR": "{:.1%}",
+                                "Rule of 40": "{:.1%}",
+                                "ROIC": "{:.1%}",
+                                "Quarterly Revenue R²": "{:.3f}",
+                                "Final Score": "{:.3f}",
+                            }),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+    except Exception as e:
+        st.error(f"Top Stocks error: {e}")
+
+
+# ======================================================================
+# TAB 3 - PRICE TARGETS
 # ======================================================================
 with tab_targets:
     try:
@@ -1121,7 +1458,8 @@ with tab_master:
                         st.warning(f"{t}: {res.get('status', 'error')} — {res.get('error', '')}")
                         continue
 
-                    direction = res["predicted_direction"]
+                    direction = res.get("final_direction", res["predicted_direction"])
+                    model_direction = res.get("model_direction", res["predicted_direction"])
                     conf = res["direction_confidence"]
                     cur = res["current_price"]
                     target = res["final_target"]
@@ -1183,7 +1521,13 @@ with tab_master:
                             st.plotly_chart(fig, use_container_width=True)
 
                         # Direction details
-                        st.markdown(f"**Probability:** ⬆ UP {res['prob_up']}% | ⬇ DOWN {res['prob_down']}% | Agreement: **{agreement}**")
+                        st.markdown(
+                            f"**ML view:** {model_direction} | ⬆ UP {res['prob_up']}% | "
+                            f"⬇ DOWN {res['prob_down']}% | Agreement: **{agreement}**"
+                        )
+
+                        if model_direction != direction:
+                            st.caption(f"Final displayed direction follows the ensemble forecast, while the ML classifier leaned {model_direction}.")
 
                         # Top features
                         top_feats = res.get("top_features", [])
@@ -1451,6 +1795,7 @@ with tab_congress:
         record_resource_urls(QUIVER_QUANT_URL)
 
         db = st.slider("Last N days", 30, 365, 90, step=30, key="quiver_days")
+        since2 = pd.Timestamp.now() - pd.Timedelta(days=db)
 
         congress_details = {}
         congress_errors = []
@@ -1501,7 +1846,6 @@ with tab_congress:
             df_cg = congress_details.get(t, pd.DataFrame())
             if df_cg.empty:
                 continue
-            since2 = pd.Timestamp.now() - pd.Timedelta(days=db)
             rec = df_cg[df_cg["Trade Date"] >= since2]
             b2 = (rec["Transaction"] == "Purchase").sum()
             s2 = (rec["Transaction"] == "Sale").sum()
@@ -1529,6 +1873,127 @@ with tab_congress:
                     st.dataframe(
                         disp.style.map(_ct, subset=["Transaction"]).map(_cp, subset=["Party"]),
                         use_container_width=True, hide_index=True
+                    )
+
+        st.markdown("---")
+        st.subheader("Insider Trading")
+        st.caption("Live from QuiverQuant — insider purchase and sale filings for each selected stock. Cached 30min.")
+
+        insider_details = {}
+        insider_errors = []
+        with st.spinner(format_loading_message("insider trade data", len(selected))):
+            insider_pres, insider_pressure_error = get_insider_pressure_result(tuple(selected), db, quiver_runtime_key)
+            if insider_pressure_error:
+                insider_errors.append(insider_pressure_error)
+
+            for t in selected:
+                df_insider, trade_error = get_insider_trades_result(t, quiver_runtime_key)
+                insider_details[t] = df_insider
+                if trade_error:
+                    insider_errors.append(trade_error)
+
+        insider_errors = list(dict.fromkeys(err for err in insider_errors if err))
+        if insider_errors:
+            st.error("\n\n".join(insider_errors))
+        elif not insider_pres.empty or any(not df.empty for df in insider_details.values()):
+            st.success(format_loaded_message("insider trade data", len(selected)))
+        else:
+            st.warning("No insider trade data was returned for the selected stocks.")
+
+        if not insider_pres.empty:
+            def _iq(v):
+                if v == "BUY PRESSURE": return "background-color:#c6efce;color:#276221"
+                if v == "SELL PRESSURE": return "background-color:#ffc7ce;color:#9c0006"
+                return "background-color:#fff2cc;color:#7d6608"
+
+            insider_styler = insider_pres.style.map(_iq, subset=["Signal"])
+            insider_formats = {}
+            for col in ["Buy Shares", "Sell Shares", "Net Shares"]:
+                if col in insider_pres.columns:
+                    insider_formats[col] = "{:,.0f}"
+            for col in ["Buy Value", "Sell Value", "Net Value"]:
+                if col in insider_pres.columns:
+                    insider_formats[col] = "${:,.2f}"
+            if insider_formats:
+                insider_styler = insider_styler.format(insider_formats)
+
+            if "Signal" in insider_pres.columns:
+                st.dataframe(
+                    insider_styler,
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.dataframe(insider_pres, use_container_width=True, hide_index=True)
+
+            fig_insider = go.Figure()
+            fig_insider.add_trace(
+                go.Bar(name="Buys", x=insider_pres["Ticker"], y=insider_pres["Buys"], marker_color="#2ecc71")
+            )
+            fig_insider.add_trace(
+                go.Bar(name="Sells", x=insider_pres["Ticker"], y=insider_pres["Sells"], marker_color="#e74c3c")
+            )
+            fig_insider.update_layout(
+                barmode="group",
+                title=f"Insider Buys vs Sells (last {db}d)",
+                height=320,
+                template="plotly_white",
+            )
+            st.plotly_chart(fig_insider, use_container_width=True)
+
+            if {"Buy Value", "Sell Value"}.issubset(insider_pres.columns):
+                fig_insider_value = go.Figure()
+                fig_insider_value.add_trace(
+                    go.Bar(name="Buy Value", x=insider_pres["Ticker"], y=insider_pres["Buy Value"], marker_color="#27ae60")
+                )
+                fig_insider_value.add_trace(
+                    go.Bar(name="Sell Value", x=insider_pres["Ticker"], y=insider_pres["Sell Value"], marker_color="#c0392b")
+                )
+                fig_insider_value.update_layout(
+                    barmode="group",
+                    title=f"Estimated Insider Buy vs Sell Value (last {db}d)",
+                    height=320,
+                    template="plotly_white",
+                    yaxis_title="Estimated $ Value",
+                )
+                st.plotly_chart(fig_insider_value, use_container_width=True)
+
+        st.subheader("Insider Details by Stock")
+        for t in selected:
+            df_insider = insider_details.get(t, pd.DataFrame())
+            if df_insider.empty:
+                continue
+
+            rec = df_insider[df_insider["Trade Date"] >= since2]
+            b2 = (rec["Transaction"] == "Purchase").sum()
+            s2 = (rec["Transaction"] == "Sale").sum()
+            with st.expander(f"{t}  |  Insider Buys:{b2}  Sells:{s2}  (last {db}d)"):
+                if rec.empty:
+                    st.info("No insider trades in this period.")
+                else:
+                    disp = rec[[
+                        "Transaction", "Insider", "Title", "Shares", "Price", "Trade Value",
+                        "Shares Held", "Shares Change Pct", "Trade Date", "Reported"
+                    ]].copy()
+                    disp["Shares"] = disp["Shares"].map(lambda v: f"{int(v):,}" if pd.notna(v) else "")
+                    disp["Price"] = disp["Price"].map(lambda v: f"${v:,.2f}" if pd.notna(v) else "")
+                    disp["Trade Value"] = disp["Trade Value"].map(lambda v: f"${v:,.2f}" if pd.notna(v) else "")
+                    disp["Shares Held"] = disp["Shares Held"].map(lambda v: f"{int(v):,}" if pd.notna(v) else "")
+                    disp["Shares Change Pct"] = disp["Shares Change Pct"].map(
+                        lambda v: f"{v * 100:,.2f}%" if pd.notna(v) else ""
+                    )
+                    disp["Trade Date"] = disp["Trade Date"].dt.strftime("%b %d, %Y").fillna("")
+                    disp["Reported"] = disp["Reported"].dt.strftime("%b %d, %Y %H:%M").fillna("")
+
+                    def _it(v):
+                        if v == "Purchase": return "background-color:#d5e8d4;color:#276221"
+                        if v == "Sale": return "background-color:#fce4ec;color:#9c0006"
+                        return ""
+
+                    st.dataframe(
+                        disp.style.map(_it, subset=["Transaction"]),
+                        use_container_width=True,
+                        hide_index=True,
                     )
 
     except Exception as e:

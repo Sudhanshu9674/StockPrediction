@@ -390,6 +390,286 @@ class TestQuiverScraperCongressParsing:
         assert pd.notna(row["Latest Trade Date"])
 
 
+class TestQuiverScraperInsiderParsing:
+    def _make_scraper_with_payload(self):
+        from quiver_scraper import QuiverScraper
+
+        now = pd.Timestamp.now().normalize()
+        old_sale = (now - pd.Timedelta(days=60)).strftime("%b %d, %Y")
+        recent_sale = (now - pd.Timedelta(days=5)).strftime("%b %d, %Y")
+        recent_purchase = (now - pd.Timedelta(days=3)).strftime("%b %d, %Y")
+
+        payload = {
+            "insider_trades": [
+                ["Legacy Seller", "Sale", 50, 120.0, 500, old_sale, (now - pd.Timedelta(days=59)).isoformat(), "Director", -0.09],
+                ["Recent Seller", "Sale", 20, 130.5, 220, recent_sale, (now - pd.Timedelta(days=4)).isoformat(), None, -0.08],
+                ["Recent Buyer", "Purchase", 100, 125.25, 1100, recent_purchase, (now - pd.Timedelta(days=2)).isoformat(), "CEO", 0.10],
+            ]
+        }
+
+        scraper = QuiverScraper()
+        scraper._public_json_get = MagicMock(return_value=payload)
+        return scraper
+
+    def test_insider_trades_parses_public_json_payload(self):
+        scraper = self._make_scraper_with_payload()
+
+        df = scraper.insider_trades("AAPL")
+
+        assert list(df["Ticker"]) == ["AAPL", "AAPL", "AAPL"]
+        assert list(df["Transaction"]) == ["Purchase", "Sale", "Sale"]
+        assert list(df["Insider"]) == ["Recent Buyer", "Recent Seller", "Legacy Seller"]
+        assert df.loc[0, "Title"] == "CEO"
+        assert df.loc[1, "Title"] == ""
+        assert df.loc[0, "Shares"] == 100
+        assert df.loc[0, "Price"] == pytest.approx(125.25)
+        assert df.loc[0, "Trade Value"] == pytest.approx(12525.0)
+        assert pd.api.types.is_datetime64_any_dtype(df["Trade Date"])
+        assert pd.api.types.is_datetime64_any_dtype(df["Reported"])
+
+    def test_insider_buy_sell_pressure_uses_recent_trades(self):
+        scraper = self._make_scraper_with_payload()
+
+        pressure = scraper.insider_buy_sell_pressure(["AAPL"], days_back=30)
+
+        row = pressure.iloc[0]
+        assert row["Ticker"] == "AAPL"
+        assert row["Buys"] == 1
+        assert row["Sells"] == 1
+        assert row["Buy Shares"] == 100
+        assert row["Sell Shares"] == 20
+        assert row["Net Shares"] == 80
+        assert row["Buy Value"] == pytest.approx(12525.0)
+        assert row["Sell Value"] == pytest.approx(2610.0)
+        assert row["Net Value"] == pytest.approx(9915.0)
+        assert row["Signal"] == "NEUTRAL"
+        assert row["Latest Insider"] == "Recent Buyer"
+        assert pd.notna(row["Latest Trade Date"])
+
+
+class TestTopStocksHelpers:
+    def _mock_growth_ticker(self):
+        cols = pd.to_datetime(["2023-12-31", "2022-12-31", "2021-12-31", "2020-12-31"])
+        financials = pd.DataFrame(
+            {
+                cols[0]: [190.0, 21.0, 2.15, 45.0, 12.0, 60.0],
+                cols[1]: [150.0, 16.0, 1.70, 30.0, 8.0, 42.0],
+                cols[2]: [120.0, 12.5, 1.35, 22.0, 5.5, 32.0],
+                cols[3]: [100.0, 10.0, 1.10, 16.0, 4.0, 22.0],
+            },
+            index=["Total Revenue", "Net Income", "Diluted EPS", "EBIT", "Tax Provision", "Pretax Income"],
+        )
+        quarterly_cols = pd.to_datetime([
+            "2024-09-30", "2024-06-30", "2024-03-31", "2023-12-31",
+            "2023-09-30", "2023-06-30", "2023-03-31", "2022-12-31",
+        ])
+        quarterly_financials = pd.DataFrame(
+            {
+                quarterly_cols[0]: [53.0],
+                quarterly_cols[1]: [49.0],
+                quarterly_cols[2]: [45.0],
+                quarterly_cols[3]: [41.0],
+                quarterly_cols[4]: [37.0],
+                quarterly_cols[5]: [33.0],
+                quarterly_cols[6]: [29.0],
+                quarterly_cols[7]: [25.0],
+            },
+            index=["Total Revenue"],
+        )
+        cashflow = pd.DataFrame(
+            {
+                cols[0]: [48.0],
+                cols[1]: [35.0],
+                cols[2]: [26.0],
+                cols[3]: [20.0],
+            },
+            index=["Free Cash Flow"],
+        )
+        balance_sheet = pd.DataFrame(
+            {
+                cols[0]: [40.0, 200.0, 20.0],
+                cols[1]: [42.0, 180.0, 18.0],
+                cols[2]: [45.0, 160.0, 15.0],
+                cols[3]: [48.0, 145.0, 12.0],
+            },
+            index=["Total Debt", "Stockholders Equity", "Cash And Cash Equivalents"],
+        )
+        earnings_dates = pd.DataFrame(
+            {
+                "EPS Estimate": [1.00, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30, 1.35],
+                "Reported EPS": [1.03, 1.08, 1.08, 1.18, 1.24, 1.30, 1.28, 1.39],
+            },
+            index=pd.to_datetime([
+                "2023-02-01", "2023-05-01", "2023-08-01", "2023-11-01",
+                "2024-02-01", "2024-05-01", "2024-08-01", "2024-11-01",
+            ]),
+        )
+        return MagicMock(
+            info={
+                "longName": "Test Growth Corp",
+                "sector": "Technology",
+                "industry": "Enterprise Software",
+                "operatingMargins": 0.22,
+                "revenueGrowth": 0.24,
+                "beta": 0.95,
+                "pegRatio": 1.00,
+                "marketCap": 1000.0,
+                "freeCashflow": 48.0,
+            },
+            financials=financials,
+            quarterly_financials=quarterly_financials,
+            cashflow=cashflow,
+            balance_sheet=balance_sheet,
+            earnings_dates=earnings_dates,
+        )
+
+    def test_load_sp500_universe_falls_back_to_config_symbols(self):
+        from config import STOCK_SYMBOLS
+        from top_stocks import load_sp500_universe, normalize_symbol
+
+        with patch("top_stocks.pd.read_html", side_effect=RuntimeError("offline")):
+            symbols, source = load_sp500_universe()
+
+        assert source == "Configured stock list fallback"
+        assert symbols == [normalize_symbol(s) for s in STOCK_SYMBOLS]
+
+    def test_earnings_surprise_std_from_percent_column(self):
+        from top_stocks import earnings_surprise_std_from_frame
+
+        frame = pd.DataFrame({"Surprise(%)": ["5.0%", "7.0%", "3.0%", "9.0%"]})
+        assert earnings_surprise_std_from_frame(frame) == pytest.approx(np.std([5.0, 7.0, 3.0, 9.0], ddof=0))
+
+    def test_positive_earnings_surprise_count_uses_latest_quarters(self):
+        from top_stocks import positive_earnings_surprise_count_from_frame
+
+        frame = pd.DataFrame(
+            {"Surprise(%)": ["5.0%", "-2.0%", "3.0%", "1.0%", "0.5%", "-1.0%", "2.0%", "4.0%"]}
+        )
+        assert positive_earnings_surprise_count_from_frame(frame) == 6
+
+    def test_compute_roic_uses_nopat_over_invested_capital(self):
+        from top_stocks import compute_roic
+
+        cols = pd.to_datetime(["2023-12-31"])
+        financials = pd.DataFrame(
+            {cols[0]: [50.0, 10.0, 40.0]},
+            index=["EBIT", "Tax Provision", "Pretax Income"],
+        )
+        balance_sheet = pd.DataFrame(
+            {cols[0]: [30.0, 150.0, 20.0]},
+            index=["Total Debt", "Stockholders Equity", "Cash And Cash Equivalents"],
+        )
+
+        assert compute_roic(financials, balance_sheet) == pytest.approx((50.0 * 0.75) / 160.0)
+
+    def test_compute_top_stock_row_builds_growth_predictability_metrics(self):
+        from top_stocks import compute_top_stock_row
+
+        with patch("top_stocks.yf.Ticker", return_value=self._mock_growth_ticker()):
+            row = compute_top_stock_row("AAPL")
+
+        assert row["Ticker"] == "AAPL"
+        assert row["Company"] == "Test Growth Corp"
+        assert row["Passed Quant Screen"] is True
+        assert row["Passed Predictability Test"] is True
+        assert row["Revenue CAGR"] > 0.20
+        assert row["EPS CAGR"] > 0.20
+        assert row["Rule of 40"] == pytest.approx(0.46)
+        assert row["ROIC"] > 0.15
+        assert row["Quarterly Revenue R²"] > 0.99
+        assert row["Positive Surprise Quarters"] == 6
+        assert row["Beta"] == pytest.approx(0.95)
+        assert row["Low-Vol Growth"] is True
+        assert row["FCF Yield"] == pytest.approx(0.048)
+        assert row["PEG Ratio"] == pytest.approx(1.0)
+        assert row["Net Income R²"] > 0.97
+        assert row["Earnings Surprise Std (%)"] > 0
+        assert row["Predictability Score"] > 0.65
+        assert row["Moat Score"] > 0.70
+        assert row["Final Score"] > 0.55
+        assert "peg ratio" in row["Moat Notes"].lower()
+
+    def test_screen_top_stocks_sorts_finalists_by_final_score(self):
+        from top_stocks import screen_top_stocks
+
+        rows = {
+            "AAA": {
+                "Ticker": "AAA", "Company": "AAA", "Passed Quant Screen": True,
+                "Passed Predictability Test": True,
+                "Shortlist Score": 0.80, "Efficiency Score": 0.79, "Predictability Score": 0.81,
+                "Revenue CAGR": 0.22, "Quarterly Revenue R²": 0.96,
+                "Final Score": 0.81, "Moat Score": 0.74, "PEG Ratio": 1.05, "PEG Score": 1.0,
+            },
+            "BBB": {
+                "Ticker": "BBB", "Company": "BBB", "Passed Quant Screen": True,
+                "Passed Predictability Test": True,
+                "Shortlist Score": 0.79, "Efficiency Score": 0.78, "Predictability Score": 0.83,
+                "Revenue CAGR": 0.24, "Quarterly Revenue R²": 0.97,
+                "Final Score": 0.88, "Moat Score": 0.86, "PEG Ratio": 1.00, "PEG Score": 1.0,
+            },
+            "CCC": {
+                "Ticker": "CCC", "Company": "CCC", "Passed Quant Screen": False,
+                "Passed Predictability Test": False,
+                "Shortlist Score": 0.91, "Efficiency Score": 0.90, "Predictability Score": 0.92,
+                "Revenue CAGR": 0.10, "Quarterly Revenue R²": 0.93,
+                "Final Score": 0.90, "Moat Score": 0.90, "PEG Ratio": 0.90, "PEG Score": 1.0,
+            },
+            "DDD": {
+                "Ticker": "DDD", "Company": "DDD", "Passed Quant Screen": True,
+                "Passed Predictability Test": True,
+                "Shortlist Score": 0.85, "Efficiency Score": 0.84, "Predictability Score": 0.86,
+                "Revenue CAGR": 0.26, "Quarterly Revenue R²": 0.98,
+                "Final Score": 0.95, "Moat Score": 0.90, "PEG Ratio": 1.40, "PEG Score": 0.79,
+            },
+        }
+
+        with patch("top_stocks.compute_top_stock_row", side_effect=lambda ticker: rows[ticker]):
+            result = screen_top_stocks(["AAA", "BBB", "CCC", "DDD"], top_n=2, pre_moat_n=4, workers=1)
+
+        assert list(result["quant_pass"]["Ticker"]) == ["DDD", "BBB", "AAA"]
+        assert list(result["predictability_pass"]["Ticker"]) == ["DDD", "BBB", "AAA"]
+        assert list(result["top_10"]["Ticker"]) == ["BBB", "AAA"]
+        assert result["universe_size"] == 4
+
+    def test_screen_top_stocks_respects_custom_weight_overrides(self):
+        from top_stocks import screen_top_stocks
+
+        rows = {
+            "AAA": {
+                "Ticker": "AAA", "Company": "AAA", "Passed Quant Screen": True,
+                "Passed Predictability Test": True,
+                "Efficiency Score": 1.00, "Predictability Score": 1.00,
+                "Sector Dominance Score": 0.20, "FCF Quality Score": 0.20,
+                "Ecosystem Score": 0.20, "PEG Score": 0.20,
+                "Revenue CAGR": 0.24, "Quarterly Revenue R²": 0.98, "PEG Ratio": 1.00,
+            },
+            "BBB": {
+                "Ticker": "BBB", "Company": "BBB", "Passed Quant Screen": True,
+                "Passed Predictability Test": True,
+                "Efficiency Score": 0.40, "Predictability Score": 0.40,
+                "Sector Dominance Score": 1.00, "FCF Quality Score": 1.00,
+                "Ecosystem Score": 1.00, "PEG Score": 1.00,
+                "Revenue CAGR": 0.22, "Quarterly Revenue R²": 0.93, "PEG Ratio": 1.00,
+            },
+        }
+
+        with patch("top_stocks.compute_top_stock_row", side_effect=lambda ticker: rows[ticker]):
+            default_result = screen_top_stocks(["AAA", "BBB"], top_n=2, pre_moat_n=2, workers=1)
+
+        with patch("top_stocks.compute_top_stock_row", side_effect=lambda ticker: rows[ticker]):
+            moat_heavy_result = screen_top_stocks(
+                ["AAA", "BBB"],
+                top_n=2,
+                pre_moat_n=2,
+                workers=1,
+                final_shortlist_weight=20,
+                final_moat_weight=80,
+            )
+
+        assert list(default_result["top_10"]["Ticker"]) == ["AAA", "BBB"]
+        assert list(moat_heavy_result["top_10"]["Ticker"]) == ["BBB", "AAA"]
+
+
 # ---------------------------------------------------------------------------
 # Config validation
 # ---------------------------------------------------------------------------
