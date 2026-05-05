@@ -51,22 +51,35 @@ class StockAnalysisRunner:
         return yf.Ticker(stock_symbol).history(period="5y")
 
     def is_stock_linear(self, stock_data):
+        """A stock is considered "linear" when its price track follows a straight
+        line closely — i.e. a linear regression of close-vs-time has a high R² and
+        a small slope relative to the price level. Endpoint comparison alone (the
+        old test) treated 100→200→100 as linear; the slope/R² test does not."""
         if stock_data is None or stock_data.empty or 'Close' not in stock_data:
             return False
 
-        start_price = float(stock_data.iloc[0]['Close'])
-        end_price = float(stock_data.iloc[-1]['Close'])
-
-        if start_price <= 0:
+        close = stock_data['Close'].dropna().astype(float)
+        if len(close) < 2 or float(close.iloc[0]) <= 0:
             return False
 
-        return bool(abs(end_price - start_price) < (0.05 * start_price))
+        x = np.arange(len(close), dtype=float)
+        y = close.values
+        slope, intercept = np.polyfit(x, y, 1)
+        fitted = slope * x + intercept
+        ss_res = float(np.sum((y - fitted) ** 2))
+        ss_tot = float(np.sum((y - y.mean()) ** 2))
+        r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+
+        net_return = abs(float(close.iloc[-1]) - float(close.iloc[0])) / float(close.iloc[0])
+        return bool(r_squared >= 0.85 and net_return < 0.05)
 
     def generate_pdf(self, content, filename):
+        # fpdf uses latin-1 internally; replace characters it can't encode
+        safe_content = content.encode("latin-1", errors="replace").decode("latin-1")
         pdf = FPDF()
         pdf.add_page()
         pdf.set_font("Arial", size=12)
-        pdf.multi_cell(0, 10, content)
+        pdf.multi_cell(0, 10, safe_content)
         pdf.output(str(filename))
 
     def save_plotly_fig_to_pdf(self, fig, stock_symbol):

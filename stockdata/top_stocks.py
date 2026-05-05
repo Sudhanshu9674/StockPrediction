@@ -9,7 +9,16 @@ import yfinance as yf
 
 from config import STOCK_SYMBOLS
 
+SP500_STOCKANALYSIS_URL = "https://stockanalysis.com/list/sp-500-stocks/"
 SP500_WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+SP400_WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies"
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    )
+}
 
 REVENUE_ROWS = ["Total Revenue"]
 NET_INCOME_ROWS = [
@@ -57,7 +66,29 @@ def normalize_symbol(symbol: str) -> str:
 
 
 def load_sp500_universe() -> tuple[list[str], str]:
-    """Return S&P 500 symbols, falling back to configured symbols if needed."""
+    """Return S&P 500 symbols.
+
+    Tries stockanalysis.com first, then Wikipedia, then the configured stock list.
+    """
+    import requests
+
+    # --- Primary: stockanalysis.com ---
+    try:
+        resp = requests.get(SP500_STOCKANALYSIS_URL, headers=_BROWSER_HEADERS, timeout=15)
+        resp.raise_for_status()
+        from io import StringIO
+        tables = pd.read_html(StringIO(resp.text))
+        if not tables:
+            raise ValueError("No tables returned from stockanalysis.com")
+        symbols = [normalize_symbol(s) for s in tables[0]["Symbol"].dropna().tolist()]
+        symbols = list(dict.fromkeys(symbols))
+        if not symbols:
+            raise ValueError("No S&P 500 symbols parsed from stockanalysis.com")
+        return symbols, "stockanalysis.com S&P 500"
+    except Exception:
+        pass
+
+    # --- Fallback: Wikipedia ---
     try:
         tables = pd.read_html(SP500_WIKI_URL)
         if not tables:
@@ -65,8 +96,26 @@ def load_sp500_universe() -> tuple[list[str], str]:
         symbols = [normalize_symbol(s) for s in tables[0]["Symbol"].dropna().tolist()]
         symbols = list(dict.fromkeys(symbols))
         if not symbols:
-            raise ValueError("No S&P 500 symbols parsed")
+            raise ValueError("No S&P 500 symbols parsed from Wikipedia")
         return symbols, "Wikipedia S&P 500"
+    except Exception:
+        pass
+
+    # --- Last resort: configured stock list ---
+    return [normalize_symbol(s) for s in STOCK_SYMBOLS], "Configured stock list fallback"
+
+
+def load_sp400_universe() -> tuple[list[str], str]:
+    """Return S&P 400 MidCap symbols, falling back to configured symbols if needed."""
+    try:
+        tables = pd.read_html(SP400_WIKI_URL)
+        if not tables:
+            raise ValueError("No tables returned from Wikipedia")
+        symbols = [normalize_symbol(s) for s in tables[0]["Symbol"].dropna().tolist()]
+        symbols = list(dict.fromkeys(symbols))
+        if not symbols:
+            raise ValueError("No S&P 400 symbols parsed")
+        return symbols, "Wikipedia S&P 400 MidCap"
     except Exception:
         return [normalize_symbol(s) for s in STOCK_SYMBOLS], "Configured stock list fallback"
 

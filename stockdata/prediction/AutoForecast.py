@@ -11,7 +11,11 @@ from statsmodels.tsa.arima.model import ARIMA
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from prediction.Backtester import StockBacktester
+from prediction._shared import apply_momentum_overlay, compute_momentum
 from prediction.prophet_utils import run_prophet_forecast, _fit_prophet, PROPHET_CANDIDATE_CONFIGS
+
+# Backwards-compat alias — keep tests / external callers happy.
+_compute_momentum = compute_momentum
 
 
 def _load_close(ticker: str, period: str) -> pd.Series | None:
@@ -30,26 +34,6 @@ def _load_close(ticker: str, period: str) -> pd.Series | None:
         return None
 
 
-def _compute_momentum(close: pd.Series) -> float:
-    """RSI + EMA crossover + trend → combined momentum score in [-1, +1]."""
-    if len(close) < 50:
-        return 0.0
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
-    rsi_val = float(rsi.iloc[-1]) if np.isfinite(rsi.iloc[-1]) else 50.0
-    rsi_sig = float(np.clip((rsi_val - 50) / 20, -1, 1))
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    macd_pct = float((ema12.iloc[-1] - ema26.iloc[-1]) / close.iloc[-1])
-    ema_sig = float(np.clip(macd_pct * 20, -1, 1))
-    ema50 = close.ewm(span=50, adjust=False).mean()
-    trend_sig = 1.0 if float(close.iloc[-1]) > float(ema50.iloc[-1]) else -1.0
-    return float(np.clip(0.35 * rsi_sig + 0.35 * ema_sig + 0.30 * trend_sig, -1, 1))
-
-
 def _forecast_arima_from_close(
     close: pd.Series,
     days: int,
@@ -62,25 +46,16 @@ def _forecast_arima_from_close(
         fitted = ARIMA(log_close, order=order, trend="t").fit()
         forecast_result = fitted.get_forecast(steps=days)
 
-    values = np.exp(forecast_result.predicted_mean)
+    values = np.exp(forecast_result.predicted_mean).values
     conf = forecast_result.conf_int(alpha=0.10)
     lo = np.exp(conf.iloc[:, 0].values)
     hi = np.exp(conf.iloc[:, 1].values)
 
-    # Momentum overlay
-    mom = _compute_momentum(close)
-    daily_vol = float(close.pct_change().dropna().std())
-    ann_vol = daily_vol * np.sqrt(252)
-    mom_adj = mom * 0.4 * ann_vol * np.sqrt(days / 252)
-    mom_adj = float(np.clip(mom_adj, -0.10, 0.10))
-    ramp = np.power(np.linspace(0, 1, days), 1.5)
-    values = values * (1 + mom_adj * ramp)
-    lo = lo * (1 + mom_adj * ramp)
-    hi = hi * (1 + mom_adj * ramp)
+    values, lo, hi = apply_momentum_overlay(values, close, days, lower=lo, upper=hi)
 
     dates = pd.bdate_range(start=close.index[-1] + pd.Timedelta(days=1), periods=days)
     return (
-        pd.Series(values.values, index=dates).round(2),
+        pd.Series(values, index=dates).round(2),
         pd.Series(lo, index=dates).round(2),
         pd.Series(hi, index=dates).round(2),
     )

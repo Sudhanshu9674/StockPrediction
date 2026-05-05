@@ -11,8 +11,12 @@ Combines:
   7. Two-stage prediction: Direction × Magnitude = Final Forecast
 """
 
+import time
+import random
 import warnings
 import logging
+from collections import OrderedDict
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -20,6 +24,8 @@ from typing import Optional
 from xgboost import XGBClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.isotonic import IsotonicRegression
+
+from prediction._shared import apply_momentum_overlay  # noqa: F401  (re-exported for callers)
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +192,17 @@ def compute_fundamental_features(ticker: str, yf_ticker=None) -> dict:
     """
     try:
         t = yf_ticker or yf.Ticker(ticker)
-        info = t.info or {}
+        info = {}
+        for _attempt in range(3):
+            try:
+                time.sleep(0.35 + random.uniform(0, 0.25))
+                info = t.info or {}
+                break
+            except Exception as _exc:
+                if "429" in str(_exc) or "Too Many" in str(_exc):
+                    time.sleep(2 ** (_attempt + 1) + random.uniform(0, 1))
+                else:
+                    raise
     except Exception:
         return {}
 
@@ -416,14 +432,15 @@ def compute_market_regime(close: pd.Series) -> dict:
     std50 = close.rolling(50).std()
     feat['Price_ZScore'] = float((close.iloc[-1] - sma50.iloc[-1]) / max(std50.iloc[-1], 0.01))
 
-    # Hurst exponent estimate (simplified) — >0.5 = trending, <0.5 = mean-reverting
+    # Hurst exponent (variance method) on log-prices — >0.5 trending, <0.5 mean-reverting.
+    # Operate on log-prices, not returns, and use std (not sqrt of std).
     try:
-        lags = range(2, min(20, len(returns) // 4))
-        tau = [np.sqrt(np.std(np.subtract(returns.values[lag:], returns.values[:-lag])))
-               for lag in lags]
+        log_prices = np.log(close.iloc[-min(len(close), 252):].values)
+        lags = list(range(2, min(20, len(log_prices) // 4)))
+        tau = [float(np.std(log_prices[lag:] - log_prices[:-lag])) for lag in lags]
         if len(tau) > 2 and all(t > 0 for t in tau):
-            reg = np.polyfit(np.log(list(lags)), np.log(tau), 1)
-            feat['Hurst'] = float(reg[0])
+            slope, _ = np.polyfit(np.log(lags), np.log(tau), 1)
+            feat['Hurst'] = float(slope)
         else:
             feat['Hurst'] = 0.5
     except Exception:
@@ -571,6 +588,7 @@ def compute_market_z_score(spy_data: pd.DataFrame | None = None) -> dict:
 
     if spy_data is None:
         try:
+            time.sleep(0.35 + random.uniform(0, 0.25))
             spy_data = yf.Ticker("SPY").history(period="3y")
         except Exception:
             return result
@@ -775,8 +793,24 @@ def _compute_rolling_regime_features(close: pd.Series) -> pd.DataFrame:
     return feat
 
 
-# Module-level SPY cache to avoid re-fetching
-_spy_cache: dict = {}
+# Module-level SPY cache (LRU-bounded so a long-running session can't bloat memory).
+_SPY_CACHE_MAX = 16
+_spy_cache: "OrderedDict[str, pd.DataFrame]" = OrderedDict()
+
+
+def _spy_cache_get(key: str):
+    val = _spy_cache.get(key)
+    if val is not None:
+        _spy_cache.move_to_end(key)
+    return val
+
+
+def _spy_cache_set(key: str, value: pd.DataFrame) -> None:
+    if key in _spy_cache:
+        _spy_cache.move_to_end(key)
+    elif len(_spy_cache) >= _SPY_CACHE_MAX:
+        _spy_cache.popitem(last=False)
+    _spy_cache[key] = value
 
 
 def _compute_spy_context_features(
@@ -806,8 +840,9 @@ def _compute_spy_context_features(
         end = stock_close.index.max() + pd.Timedelta(days=1)
         cache_key = f"{start.date()}_{end.date()}"
 
-        if cache_key in _spy_cache:
-            spy_data = _spy_cache[cache_key]
+        cached = _spy_cache_get(cache_key)
+        if cached is not None:
+            spy_data = cached
         else:
             try:
                 spy_data = yf.Ticker("SPY").history(start=start, end=end)
@@ -817,7 +852,7 @@ def _compute_spy_context_features(
                     spy_data.index.tz_localize(None)
                     if spy_data.index.tz else spy_data.index
                 )
-                _spy_cache[cache_key] = spy_data
+                _spy_cache_set(cache_key, spy_data)
             except Exception:
                 return feat
 
@@ -1283,7 +1318,17 @@ class MasterStockPredictor:
 
         # --- Step 1: Load price data (single fetch, reused everywhere) ---
         yf_ticker = yf.Ticker(ticker)
-        data = yf_ticker.history(period=f"{self.lookback_years}y")
+        for _attempt in range(3):
+            try:
+                time.sleep(0.35 + random.uniform(0, 0.25))
+                data = yf_ticker.history(period=f"{self.lookback_years}y")
+                break
+            except Exception as _exc:
+                if "429" in str(_exc) or "Too Many" in str(_exc):
+                    time.sleep(2 ** (_attempt + 1) + random.uniform(0, 1))
+                    data = pd.DataFrame()
+                else:
+                    raise
         if data.empty or len(data) < 120:
             result["status"] = "insufficient_data"
             return result

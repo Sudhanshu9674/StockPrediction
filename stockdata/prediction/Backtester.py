@@ -8,6 +8,8 @@ Strategy:
   - Compare forecast vs actual prices (which now exist)
   - Report MAE, RMSE, MAPE, and Directional Accuracy
 """
+import random
+import time
 import warnings
 import sys
 from pathlib import Path
@@ -19,6 +21,7 @@ from statsmodels.tsa.arima.model import ARIMA
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from logging_config import get_logger
+from prediction._shared import apply_momentum_overlay, compute_momentum
 from prediction.prophet_utils import run_prophet_forecast
 
 logger = get_logger(__name__)
@@ -128,7 +131,18 @@ class StockBacktester:
         actual_close: daily Close prices AFTER the cutoff (ground truth)
         """
         try:
-            data = yf.Ticker(ticker).history(period="max")
+            data = pd.DataFrame()
+            for _attempt in range(3):
+                try:
+                    time.sleep(0.35 + random.uniform(0, 0.25))
+                    data = yf.Ticker(ticker).history(period="max")
+                    break
+                except Exception as _exc:
+                    msg = str(_exc).lower()
+                    if "429" in msg or "too many" in msg or "rate" in msg:
+                        time.sleep(2 ** (_attempt + 1) + random.uniform(0, 1))
+                    else:
+                        raise
             if data.empty:
                 logger.warning(f"No data for {ticker}")
                 return None, None, None
@@ -170,25 +184,7 @@ class StockBacktester:
     # ARIMA backtest
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _compute_momentum(close: pd.Series) -> float:
-        """RSI + EMA crossover + trend → combined momentum score in [-1, +1]."""
-        if len(close) < 50:
-            return 0.0
-        delta = close.diff()
-        gain = delta.where(delta > 0, 0.0).rolling(14).mean()
-        loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
-        rs = gain / loss.replace(0, np.nan)
-        rsi = 100 - (100 / (1 + rs))
-        rsi_val = float(rsi.iloc[-1]) if np.isfinite(rsi.iloc[-1]) else 50.0
-        rsi_sig = float(np.clip((rsi_val - 50) / 20, -1, 1))
-        ema12 = close.ewm(span=12, adjust=False).mean()
-        ema26 = close.ewm(span=26, adjust=False).mean()
-        macd_pct = float((ema12.iloc[-1] - ema26.iloc[-1]) / close.iloc[-1])
-        ema_sig = float(np.clip(macd_pct * 20, -1, 1))
-        ema50 = close.ewm(span=50, adjust=False).mean()
-        trend_sig = 1.0 if float(close.iloc[-1]) > float(ema50.iloc[-1]) else -1.0
-        return float(np.clip(0.35 * rsi_sig + 0.35 * ema_sig + 0.30 * trend_sig, -1, 1))
+    _compute_momentum = staticmethod(compute_momentum)
 
     def backtest_arima(self, ticker: str) -> dict:
         """Run ARIMA backtest for a single ticker. Returns result dict or {}."""
@@ -204,22 +200,17 @@ class StockBacktester:
                 fitted = model.fit()
 
             forecast_log = fitted.forecast(steps=self.forecast_days)
-            forecast_values = np.exp(forecast_log)
+            forecast_values = np.exp(forecast_log).values
 
-            # Momentum overlay
-            mom = self._compute_momentum(train)
-            daily_vol = float(train.pct_change().dropna().std())
-            ann_vol = daily_vol * np.sqrt(252)
-            mom_adj = mom * 0.4 * ann_vol * np.sqrt(self.forecast_days / 252)
-            mom_adj = float(np.clip(mom_adj, -0.10, 0.10))
-            ramp = np.power(np.linspace(0, 1, self.forecast_days), 1.5)
-            forecast_values = forecast_values * (1 + mom_adj * ramp)
+            forecast_values, _, _ = apply_momentum_overlay(
+                forecast_values, train, self.forecast_days,
+            )
 
             future_dates = pd.bdate_range(
                 start=train.index[-1] + pd.Timedelta(days=1),
                 periods=self.forecast_days,
             )
-            forecast = pd.Series(forecast_values.values, index=future_dates, name=ticker)
+            forecast = pd.Series(forecast_values, index=future_dates, name=ticker)
 
             metrics = compute_metrics(actual, forecast)
             return {

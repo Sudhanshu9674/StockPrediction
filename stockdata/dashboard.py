@@ -3,6 +3,8 @@ Interactive Stock Analysis Dashboard
 Run: streamlit run stockdata/dashboard.py
 """
 import sys
+import time
+import random
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -10,8 +12,34 @@ from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
+import requests as _requests
 import streamlit as st
 import yfinance as yf
+
+# ── yfinance rate-limit helpers ──────────────────────────────────────────────
+_YF_MIN_INTERVAL = 0.35          # seconds between yfinance calls (per thread)
+_YF_MAX_RETRIES = 3
+_YF_BACKOFF_BASE = 2.0           # exponential backoff multiplier
+
+
+def yf_history_safe(ticker_str: str, **kwargs):
+    """Fetch yf.Ticker(ticker).history(**kwargs) with retry on 429 / transient errors."""
+    for attempt in range(_YF_MAX_RETRIES):
+        try:
+            time.sleep(_YF_MIN_INTERVAL + random.uniform(0, 0.25))
+            tk = yf.Ticker(ticker_str)
+            data = tk.history(**kwargs)
+            return tk, data
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "429" in msg or "too many" in msg or "rate" in msg:
+                wait = _YF_BACKOFF_BASE ** (attempt + 1) + random.uniform(0, 1)
+                time.sleep(wait)
+            else:
+                raise
+    # last-ditch attempt without retry guard
+    tk = yf.Ticker(ticker_str)
+    return tk, tk.history(**kwargs)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import STOCK_SYMBOLS
@@ -23,6 +51,7 @@ from dashboard_utils import (
     normalize_congress_pressure,
     validate_selected_symbols,
 )
+from prediction._shared import apply_momentum_overlay, compute_momentum
 
 st.set_page_config(
     page_title="Stock Prediction Pro",
@@ -88,6 +117,18 @@ with st.sidebar:
     bt_cutoff = st.slider("Cutoff (days ago)", 60, 1825, 180, step=30)
     run_backtest = st.checkbox("Run Backtest", value=True)
     st.markdown("---")
+    st.subheader("⚡ Performance")
+    prewarm_all = st.checkbox(
+        "Pre-load all tabs in parallel",
+        value=True,
+        help=(
+            "Streamlit always runs tab code top-to-bottom, so without this each "
+            "tab triggers its own yfinance fetches when opened. Enabling this "
+            "runs every enabled tab's fetches in one parallel batch up front, "
+            "so once it finishes any tab opens instantly from cache."
+        ),
+    )
+    st.markdown("---")
     if st.button("Clear Cache & Refresh", use_container_width=True):
         st.cache_data.clear()
         st.session_state.pop(RESOURCE_SESSION_KEY, None)
@@ -128,9 +169,11 @@ tabs = st.tabs([
     "\U0001f52c Backtest",
     "\U0001f4f0 News & Sentiment",
     "\U0001f3db Congress Trades",
+    "📈 Williams Prediction",
 ])
 (tab_summary, tab_top_stocks, tab_targets, tab_buysignal, tab_history,
- tab_prophet, tab_arima, tab_master, tab_backtest, tab_news, tab_congress) = tabs
+ tab_prophet, tab_arima, tab_master, tab_backtest, tab_news, tab_congress,
+ tab_williams) = tabs
 
 
 # ======================================================================
@@ -139,16 +182,27 @@ tabs = st.tabs([
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_info(ticker: str) -> dict:
-    try:
-        return yf.Ticker(ticker).info or {}
-    except Exception:
-        return {}
+    for _attempt in range(3):
+        try:
+            time.sleep(0.4 + random.uniform(0, 0.3))
+            info = yf.Ticker(ticker).info or {}
+            if info and info.get("regularMarketPrice") is not None:
+                return info
+            # Empty or missing key fields — might be rate-limited, retry
+            if _attempt < 2:
+                time.sleep(2 ** (_attempt + 1) + random.uniform(0, 1))
+        except Exception as _exc:
+            if "429" in str(_exc) or "Too Many" in str(_exc):
+                time.sleep(2 ** (_attempt + 1) + random.uniform(0, 1))
+            else:
+                return {}
+    return info if info else {}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_history(ticker: str, period: str) -> pd.DataFrame:
     try:
-        df = yf.Ticker(ticker).history(period=period)
+        _, df = yf_history_safe(ticker, period=period)
         if df.index.tz is not None:
             df.index = df.index.tz_localize(None)
         return df
@@ -193,7 +247,7 @@ def prophet_multi_horizon(ticker: str) -> dict:
     """Run Prophet once -> 30d / 180d / 1yr price targets."""
     try:
         from prediction.prophet_utils import prepare_prophet_training_series, run_prophet_forecast
-        raw = yf.Ticker(ticker).history(period="max")
+        _, raw = yf_history_safe(ticker, period="max")
         if raw.empty:
             return {}
         close = raw["Close"].dropna()
@@ -229,25 +283,8 @@ def prophet_multi_horizon(ticker: str) -> dict:
         return {}
 
 
-def _compute_momentum(close: pd.Series) -> float:
-    """RSI + EMA crossover + trend → combined momentum score in [-1, +1]."""
-    import numpy as np
-    if len(close) < 50:
-        return 0.0
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
-    rsi_val = float(rsi.iloc[-1]) if np.isfinite(rsi.iloc[-1]) else 50.0
-    rsi_sig = float(np.clip((rsi_val - 50) / 20, -1, 1))
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    macd_pct = float((ema12.iloc[-1] - ema26.iloc[-1]) / close.iloc[-1])
-    ema_sig = float(np.clip(macd_pct * 20, -1, 1))
-    ema50 = close.ewm(span=50, adjust=False).mean()
-    trend_sig = 1.0 if float(close.iloc[-1]) > float(ema50.iloc[-1]) else -1.0
-    return float(np.clip(0.35 * rsi_sig + 0.35 * ema_sig + 0.30 * trend_sig, -1, 1))
+# Backwards-compat alias for any code that still references the old private name.
+_compute_momentum = compute_momentum
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -256,7 +293,7 @@ def get_arima_cached(ticker: str, days: int = 30):
     try:
         import numpy as np
         from statsmodels.tsa.arima.model import ARIMA
-        data = yf.Ticker(ticker).history(period="2y")
+        _, data = yf_history_safe(ticker, period="2y")
         if data.empty:
             return None, None, None
         close = data["Close"].dropna()
@@ -268,25 +305,16 @@ def get_arima_cached(ticker: str, days: int = 30):
             warnings.simplefilter("ignore")
             fitted = ARIMA(log_close, order=(5, 1, 2), trend="t").fit()
             fc_r = fitted.get_forecast(steps=days)
-        vals = np.exp(fc_r.predicted_mean)
+        vals = np.exp(fc_r.predicted_mean).values
         conf = fc_r.conf_int(alpha=0.10)
         lo = np.exp(conf.iloc[:, 0].values)
         hi = np.exp(conf.iloc[:, 1].values)
 
-        # Momentum overlay: nudge forecast direction based on RSI + EMA signals
-        mom = _compute_momentum(close)
-        daily_vol = float(close.pct_change().dropna().std())
-        ann_vol = daily_vol * np.sqrt(252)
-        mom_adj = mom * 0.4 * ann_vol * np.sqrt(days / 252)  # capped by vol
-        mom_adj = float(np.clip(mom_adj, -0.10, 0.10))
-        ramp = np.power(np.linspace(0, 1, days), 1.5)
-        vals = vals * (1 + mom_adj * ramp)
-        lo = lo * (1 + mom_adj * ramp)
-        hi = hi * (1 + mom_adj * ramp)
+        vals, lo, hi = apply_momentum_overlay(vals, close, days, lower=lo, upper=hi)
 
         dates = pd.bdate_range(start=close.index[-1] + pd.Timedelta(days=1), periods=days)
         return (
-            pd.Series(vals.values, index=dates).round(2),
+            pd.Series(vals, index=dates).round(2),
             pd.Series(lo, index=dates).round(2),
             pd.Series(hi, index=dates).round(2),
         )
@@ -305,12 +333,19 @@ def get_auto_best_forecast(ticker: str, days: int = 30, cutoff_days_ago: int = 9
         return {}
 
 
+@st.cache_resource(show_spinner=False)
+def _get_master_predictor(forecast_days: int):
+    """A single MasterStockPredictor per (forecast_days) — keeps the per-ticker
+    XGBoost model cache alive across reruns instead of retraining on each call."""
+    from prediction.MasterPredictor import MasterStockPredictor
+    return MasterStockPredictor(forecast_days=forecast_days)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_master_prediction(ticker: str, days: int = 30) -> dict:
     """Master Predictor: XGBoost direction + ARIMA/Prophet magnitude + fundamentals."""
     try:
-        from prediction.MasterPredictor import MasterStockPredictor
-        predictor = MasterStockPredictor(forecast_days=days)
+        predictor = _get_master_predictor(days)
         return predictor.predict(ticker, days=days)
     except Exception as e:
         import logging
@@ -477,6 +512,57 @@ def _par_progress(fn, items, *args, n=6, label="items"):
 
 
 # ======================================================================
+# PARALLEL PREFETCH — populate every tab's @st.cache_data entry up front
+# ======================================================================
+def _prewarm_all_tabs(symbols: list[str]) -> None:
+    """Run every enabled per-ticker fetch in one parallel batch.
+
+    Streamlit renders tab bodies sequentially in a single Python thread, so
+    without this each tab kicks off its own yfinance round-trips when opened —
+    feeling like "tabs wait for each other". By calling every cached function
+    once up front, we populate ``@st.cache_data`` so each tab body's later call
+    returns from cache instantly. Already-warm caches make this a no-op.
+    """
+    if not symbols:
+        return
+
+    tasks: list[tuple[str, callable]] = []
+    for t in symbols:
+        tasks.append((f"info:{t}",    lambda x=t: load_info(x)))
+        tasks.append((f"history:{t}", lambda x=t: load_history(x, period)))
+        tasks.append((f"buysig:{t}",  lambda x=t: get_buy_signal(x)))
+        if run_prophet:
+            tasks.append((f"prophet:{t}", lambda x=t: prophet_multi_horizon(x)))
+        if run_arima:
+            tasks.append((f"arima:{t}", lambda x=t: get_arima_cached(x)))
+        if run_master:
+            tasks.append((f"master:{t}", lambda x=t: get_master_prediction(x, master_days)))
+
+    # One batch task — news is cheaper as a single multi-ticker call.
+    tasks.append(("news:all", lambda: get_news_all(tuple(symbols))))
+
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    total = len(tasks)
+    status_text.caption(
+        f"⚡ Pre-loading {total} fetches in parallel — every tab will open instantly when this finishes…"
+    )
+    done = 0
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(fn) for _, fn in tasks]
+        for _ in as_completed(futs):
+            done += 1
+            progress_bar.progress(done / total)
+            status_text.caption(f"⚡ Pre-loading {done} / {total} (parallel)…")
+    progress_bar.empty()
+    status_text.caption(f"✅ Prefetch complete — {total} fetches cached, all tabs are instant.")
+
+
+if prewarm_all:
+    _prewarm_all_tabs(selected)
+
+
+# ======================================================================
 # TAB 1 - SUMMARY
 # ======================================================================
 with tab_summary:
@@ -487,7 +573,7 @@ with tab_summary:
             st.info("Enable **Run Summary** above.")
         else:
             record_resource_urls(YAHOO_FINANCE_URL)
-            info_map = _par_progress(load_info, selected, label="financial metrics")
+            info_map = _par_progress(load_info, selected, n=3, label="financial metrics")
 
             rows = []
             for t in selected:
@@ -837,8 +923,7 @@ with tab_top_stocks:
                 """Fetch 3-year returns for all symbols and return top 50 (parallelised)."""
                 def _fetch_one(sym: str) -> dict | None:
                     try:
-                        tk = yf.Ticker(sym)
-                        hist = tk.history(period="3y")
+                        tk, hist = yf_history_safe(sym, period="3y")
                         if hist.empty or len(hist) < 60:
                             return None
                         hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
@@ -864,7 +949,7 @@ with tab_top_stocks:
                         return None
 
                 rows = []
-                with ThreadPoolExecutor(max_workers=12) as ex:
+                with ThreadPoolExecutor(max_workers=5) as ex:
                     futs = {ex.submit(_fetch_one, s): s for s in symbols}
                     for f in as_completed(futs):
                         r = f.result()
@@ -917,6 +1002,308 @@ with tab_top_stocks:
     except Exception as e:
         st.error(f"Top 50 Gainers error: {e}")
 
+    # ── Top 50 Price Gainers (Last 1 Year) — independent of Elite screen ─
+    try:
+        st.markdown("---")
+        st.subheader("📈 Top 50 Price Gainers — Last 1 Year")
+        st.caption("Stocks from the S&P 500 universe ranked by highest price increase over the past 1 year.")
+
+        run_gainers_1y = st.checkbox("Run Top 50 Gainers (1Y)", value=True, key="run_gainers_1y")
+        if not run_gainers_1y:
+            st.info("Enable **Run Top 50 Gainers (1Y)** above.")
+        else:
+            @st.cache_data(ttl=3600, show_spinner=False)
+            def _top_gainers_1y(symbols: tuple) -> pd.DataFrame:
+                """Fetch 1-year returns for all symbols and return top 50 (parallelised)."""
+                def _fetch_one(sym: str) -> dict | None:
+                    try:
+                        tk, hist = yf_history_safe(sym, period="1y")
+                        if hist.empty or len(hist) < 20:
+                            return None
+                        hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
+                        close = hist["Close"].dropna()
+                        if len(close) < 20:
+                            return None
+                        start_price = float(close.iloc[0])
+                        end_price = float(close.iloc[-1])
+                        pct_change = (end_price - start_price) / start_price * 100
+                        info = tk.info or {}
+                        mcap = info.get("marketCap", None)
+                        div_yield = info.get("dividendYield", None)
+                        return {
+                            "Ticker": sym,
+                            "Market Cap": mcap,
+                            "Dividend Yield (%)": round(div_yield * 100, 2) if isinstance(div_yield, (int, float)) else None,
+                            "Price 1Y Ago ($)": round(start_price, 2),
+                            "Current Price ($)": round(end_price, 2),
+                            "Change ($)": round(end_price - start_price, 2),
+                            "Change (%)": round(pct_change, 1),
+                        }
+                    except Exception:
+                        return None
+
+                rows = []
+                with ThreadPoolExecutor(max_workers=5) as ex:
+                    futs = {ex.submit(_fetch_one, s): s for s in symbols}
+                    for f in as_completed(futs):
+                        r = f.result()
+                        if r is not None:
+                            rows.append(r)
+
+                if not rows:
+                    return pd.DataFrame()
+                df = pd.DataFrame(rows).sort_values("Change (%)", ascending=False).head(50).reset_index(drop=True)
+                df.index = df.index + 1  # 1-based rank
+                df.index.name = "Rank"
+                return df
+
+            with st.spinner("Fetching 1-year price data for S&P 500 universe..."):
+                from top_stocks import load_sp500_universe
+                universe_syms_1y, _ = load_sp500_universe()
+                gainers_1y_df = _top_gainers_1y(tuple(universe_syms_1y))
+
+            if gainers_1y_df.empty:
+                st.warning("Could not retrieve price data.")
+            else:
+                def _fmt_mcap_1y(val):
+                    if not isinstance(val, (int, float)) or pd.isna(val):
+                        return "N/A"
+                    if val >= 1e12:
+                        return f"${val/1e12:.2f}T"
+                    if val >= 1e9:
+                        return f"${val/1e9:.1f}B"
+                    if val >= 1e6:
+                        return f"${val/1e6:.0f}M"
+                    return f"${val:,.0f}"
+
+                def _fmt_div_1y(val):
+                    if not isinstance(val, (int, float)) or pd.isna(val):
+                        return "—"
+                    return f"{val:.2f}%"
+
+                st.dataframe(
+                    gainers_1y_df.style.format({
+                        "Market Cap": _fmt_mcap_1y,
+                        "Dividend Yield (%)": _fmt_div_1y,
+                        "Price 1Y Ago ($)": "${:.2f}",
+                        "Current Price ($)": "${:.2f}",
+                        "Change ($)": "${:+.2f}",
+                        "Change (%)": "{:+.1f}%",
+                    }).map(_clr_pct, subset=["Change (%)"]),
+                    use_container_width=True,
+                )
+
+    except Exception as e:
+        st.error(f"Top 50 Gainers (1Y) error: {e}")
+
+    # ── S&P 500 Membership Changes (Last Year) ──────────────────────────
+    try:
+        st.markdown("---")
+        st.subheader("🔄 S&P 500 Membership Changes — Last Year")
+        st.caption(
+            "Stocks added to and removed from the S&P 500 in the past year, "
+            "sourced from the Wikipedia historical changes table."
+        )
+        record_resource_urls("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
+
+        @st.cache_data(ttl=3600, show_spinner=False)
+        def _load_sp500_changes() -> pd.DataFrame:
+            """Parse the S&P 500 historical-changes table from Wikipedia."""
+            resp = _requests.get(
+                SP500_WIKI_URL,
+                headers={"User-Agent": "StockDashboard/1.0 (educational project)"},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            tables = pd.read_html(resp.text)
+            if len(tables) < 2:
+                return pd.DataFrame()
+            changes = tables[1]
+            # Flatten multi-level columns if present
+            if isinstance(changes.columns, pd.MultiIndex):
+                changes.columns = [
+                    " ".join(str(c) for c in col).strip() for col in changes.columns
+                ]
+            return changes
+
+        with st.spinner("Loading S&P 500 membership changes..."):
+            from top_stocks import SP500_WIKI_URL
+            changes_df = _load_sp500_changes()
+
+        if changes_df.empty:
+            st.warning("Could not retrieve S&P 500 changes data.")
+        else:
+            # Identify the date column
+            date_col = None
+            for c in changes_df.columns:
+                if "date" in c.lower():
+                    date_col = c
+                    break
+            if date_col is None:
+                date_col = changes_df.columns[0]
+
+            changes_df[date_col] = pd.to_datetime(changes_df[date_col], errors="coerce")
+            one_year_ago = pd.Timestamp.now() - pd.Timedelta(days=365)
+            recent = changes_df[changes_df[date_col] >= one_year_ago].copy()
+
+            if recent.empty:
+                st.info("No S&P 500 membership changes found in the last year.")
+            else:
+                # Identify added / removed ticker columns
+                added_ticker_col = None
+                added_name_col = None
+                removed_ticker_col = None
+                removed_name_col = None
+                reason_col = None
+                for c in recent.columns:
+                    cl = c.lower()
+                    if "added" in cl and "ticker" in cl:
+                        added_ticker_col = c
+                    elif "added" in cl and ("security" in cl or "name" in cl):
+                        added_name_col = c
+                    elif "removed" in cl and "ticker" in cl:
+                        removed_ticker_col = c
+                    elif "removed" in cl and ("security" in cl or "name" in cl):
+                        removed_name_col = c
+                    elif "reason" in cl:
+                        reason_col = c
+
+                # -- Fetch price / market-cap data for all tickers in changes --
+                @st.cache_data(ttl=3600, show_spinner=False)
+                def _fetch_change_prices(tickers_tuple: tuple) -> dict:
+                    """Return {ticker: {price_1y, price_now, mcap}} via yfinance."""
+                    def _one(sym):
+                        try:
+                            tk, hist = yf_history_safe(sym, period="1y")
+                            if hist.empty:
+                                return sym, {}
+                            hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
+                            close = hist["Close"].dropna()
+                            price_1y = float(close.iloc[0]) if len(close) > 0 else None
+                            price_now = float(close.iloc[-1]) if len(close) > 0 else None
+                            info = tk.info or {}
+                            mcap = info.get("marketCap", None)
+                            return sym, {"price_1y": price_1y, "price_now": price_now, "mcap": mcap}
+                        except Exception:
+                            return sym, {}
+                    out = {}
+                    with ThreadPoolExecutor(max_workers=5) as ex:
+                        for sym, data in ex.map(lambda s: _one(s), tickers_tuple):
+                            out[sym] = data
+                    return out
+
+                all_change_tickers = set()
+                if added_ticker_col:
+                    all_change_tickers.update(
+                        recent[added_ticker_col].dropna().astype(str).str.strip().loc[lambda s: s != ""].tolist()
+                    )
+                if removed_ticker_col:
+                    all_change_tickers.update(
+                        recent[removed_ticker_col].dropna().astype(str).str.strip().loc[lambda s: s != ""].tolist()
+                    )
+
+                price_data = {}
+                if all_change_tickers:
+                    with st.spinner(f"Fetching price data for {len(all_change_tickers)} tickers..."):
+                        price_data = _fetch_change_prices(tuple(sorted(all_change_tickers)))
+
+                def _fmt_mcap_chg(val):
+                    if not isinstance(val, (int, float)) or pd.isna(val):
+                        return "N/A"
+                    if val >= 1e12:
+                        return f"${val/1e12:.2f}T"
+                    if val >= 1e9:
+                        return f"${val/1e9:.1f}B"
+                    if val >= 1e6:
+                        return f"${val/1e6:.0f}M"
+                    return f"${val:,.0f}"
+
+                def _enrich(disp_df, ticker_col_name):
+                    """Add Price 1Y Ago, Current Price, Market Cap columns."""
+                    p1y, pnow, mcaps = [], [], []
+                    for t in disp_df[ticker_col_name]:
+                        d = price_data.get(str(t).strip(), {})
+                        p1y.append(d.get("price_1y"))
+                        pnow.append(d.get("price_now"))
+                        mcaps.append(d.get("mcap"))
+                    disp_df["Price 1Y Ago ($)"] = p1y
+                    disp_df["Current Price ($)"] = pnow
+                    disp_df["Market Cap"] = mcaps
+                    return disp_df
+
+                # ── Newly Joined ──
+                st.subheader("🟢 Newly Added to S&P 500 (Last Year)")
+                if added_ticker_col:
+                    joined = recent[recent[added_ticker_col].notna() & (recent[added_ticker_col].astype(str).str.strip() != "")].copy()
+                    if joined.empty:
+                        st.info("No additions found in the last year.")
+                    else:
+                        display_cols = [date_col, added_ticker_col]
+                        if added_name_col:
+                            display_cols.append(added_name_col)
+                        if reason_col:
+                            display_cols.append(reason_col)
+                        disp = joined[display_cols].copy()
+                        disp[date_col] = disp[date_col].dt.strftime("%b %d, %Y")
+                        disp = disp.rename(columns={
+                            date_col: "Effective Date",
+                            added_ticker_col: "Ticker",
+                            **(({added_name_col: "Company"}) if added_name_col else {}),
+                            **(({reason_col: "Reason"}) if reason_col else {}),
+                        })
+                        disp = _enrich(disp, "Ticker")
+                        disp = disp.reset_index(drop=True)
+                        disp.index = disp.index + 1
+                        disp.index.name = "#"
+                        st.dataframe(
+                            disp.style.format({
+                                "Price 1Y Ago ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                "Current Price ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                "Market Cap": _fmt_mcap_chg,
+                            }),
+                            use_container_width=True,
+                        )
+                else:
+                    st.warning("Could not identify the 'Added' ticker column in the changes table.")
+
+                # ── Removed ──
+                st.subheader("🔴 Removed from S&P 500 (Last Year)")
+                if removed_ticker_col:
+                    left = recent[recent[removed_ticker_col].notna() & (recent[removed_ticker_col].astype(str).str.strip() != "")].copy()
+                    if left.empty:
+                        st.info("No removals found in the last year.")
+                    else:
+                        display_cols = [date_col, removed_ticker_col]
+                        if removed_name_col:
+                            display_cols.append(removed_name_col)
+                        if reason_col:
+                            display_cols.append(reason_col)
+                        disp = left[display_cols].copy()
+                        disp[date_col] = disp[date_col].dt.strftime("%b %d, %Y")
+                        disp = disp.rename(columns={
+                            date_col: "Effective Date",
+                            removed_ticker_col: "Ticker",
+                            **(({removed_name_col: "Company"}) if removed_name_col else {}),
+                            **(({reason_col: "Reason"}) if reason_col else {}),
+                        })
+                        disp = _enrich(disp, "Ticker")
+                        disp = disp.reset_index(drop=True)
+                        disp.index = disp.index + 1
+                        disp.index.name = "#"
+                        st.dataframe(
+                            disp.style.format({
+                                "Price 1Y Ago ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                "Current Price ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                "Market Cap": _fmt_mcap_chg,
+                            }),
+                            use_container_width=True,
+                        )
+                else:
+                    st.warning("Could not identify the 'Removed' ticker column in the changes table.")
+
+    except Exception as e:
+        st.error(f"S&P 500 Membership Changes error: {e}")
+
 
 # ======================================================================
 # TAB 3 - PRICE TARGETS
@@ -937,6 +1324,8 @@ with tab_targets:
             for i, t in enumerate(selected):
                 _pt_prog.progress((i + 1) / len(selected))
                 _pt_status.caption(f"⏳ Price targets: {i + 1} / {len(selected)} — {t}")
+                if i > 0:
+                    time.sleep(0.5 + random.uniform(0, 0.5))
                 r = prophet_multi_horizon(t)
                 if r:
                     def _f(p, c):
@@ -1004,7 +1393,7 @@ with tab_targets:
                                 annotation_text=str(yr), annotation_position="top"
                             )
                         fig.update_layout(title=f"{t} \u2014 Price Targets", xaxis_title="Date",
-                                          yaxis_title="Price ($)", height=440, template="plotly_white")
+                                          yaxis_title="Price ($)", height=560, template="plotly_white")
                         st.plotly_chart(fig, use_container_width=True)
                         c1, c2, c3, c4 = st.columns(4)
                         c1.metric("Current", f"${r['current']:.2f}")
@@ -1049,6 +1438,8 @@ with tab_buysignal:
         for i, t in enumerate(selected):
             _bs_prog.progress((i + 1) / len(selected))
             _bs_status.caption(f"⏳ Buy signals: {i + 1} / {len(selected)} — {t}")
+            if i > 0:
+                time.sleep(0.4 + random.uniform(0, 0.3))
             try:
                 az, bm, _ = get_buy_signal(t)
                 if az is None:
@@ -1333,6 +1724,8 @@ with tab_prophet:
             for _pi, t in enumerate(selected):
                 _proph_prog.progress((_pi + 1) / len(selected))
                 _proph_status.caption(f"⏳ Prophet forecasts: {_pi + 1} / {len(selected)} — {t}")
+                if _pi > 0:
+                    time.sleep(0.5 + random.uniform(0, 0.5))
                 h = load_history(t, "max")
                 if h.empty:
                     st.warning(f"No data for {t}")
@@ -1413,7 +1806,7 @@ with tab_prophet:
                     fig.update_layout(title=f"{t} \u2014 Prophet 12-Month",
                                       xaxis_title="Date", yaxis_title="Price ($)",
                                       xaxis_range=[rec["ds"].min(), fcf["ds"].max() + pd.Timedelta(days=10)],
-                                      height=480, template="plotly_white",
+                                      height=620, template="plotly_white",
                                       legend=dict(x=1.01, y=1.0, xanchor="left", yanchor="top"),
                                       margin=dict(r=180))
                     st.plotly_chart(fig, use_container_width=True)
@@ -1446,6 +1839,8 @@ with tab_prophet:
             for _si, t in enumerate(selected):
                 _sp_prog.progress((_si + 1) / len(selected))
                 _sp_status.caption(f"⏳ Sentiment Prophet: {_si + 1} / {len(selected)} — {t}")
+                if _si > 0:
+                    time.sleep(0.5 + random.uniform(0, 0.5))
                 res = ps.forecast(t)
                 if not res:
                     st.warning(f"Could not forecast {t}.")
@@ -1512,6 +1907,8 @@ with tab_arima:
             for i, t in enumerate(selected):
                 _ar_prog.progress((i + 1) / len(selected))
                 _ar_status.caption(f"⏳ ARIMA forecasts: {i + 1} / {len(selected)} — {t}")
+                if i > 0:
+                    time.sleep(0.5 + random.uniform(0, 0.5))
                 fc, lo, hi = get_arima_cached(t)
                 if fc is None:
                     st.warning(f"Could not forecast {t}. Not enough data or model failed to converge.")
@@ -1585,6 +1982,8 @@ with tab_master:
             for i, t in enumerate(selected):
                 _mp_prog.progress((i + 1) / len(selected))
                 _mp_status.caption(f"⏳ Master Predictions: {i + 1} / {len(selected)} — {t}")
+                if i > 0:
+                    time.sleep(0.5 + random.uniform(0, 0.5))
                 res = get_master_prediction(t, days=master_days)
                 if res.get("status") != "success":
                     st.warning(f"{t}: {res.get('status', 'error')} — {res.get('error', '')}")
@@ -1923,7 +2322,7 @@ with tab_congress:
         st.caption("Live from QuiverQuant \u2014 US House & Senate disclosure filings. Cached 30min.")
         record_resource_urls(QUIVER_QUANT_URL)
 
-        db = st.slider("Last N days", 30, 365, 90, step=30, key="quiver_days")
+        db = st.slider("Last N days", 30, 365, 30, step=30, key="quiver_days")
         since2 = pd.Timestamp.now() - pd.Timedelta(days=db)
 
         congress_details = {}
@@ -2141,3 +2540,311 @@ with tab_congress:
 
     except Exception as e:
         st.error(f"Congress Trades error: {e}")
+
+
+# ======================================================================
+# TAB: Williams Prediction
+# ======================================================================
+with tab_williams:
+    try:
+        st.subheader("📈 Williams Prediction — $10K → $1M Strategy")
+        st.caption(
+            "Inspired by **Larry Williams'** 1987 World Cup Championship strategy. "
+            "Combines Williams %R, Accumulation/Distribution, momentum breakouts, "
+            "seasonality cycles, and sentiment extremes to find high-conviction trades."
+        )
+
+        run_williams = st.checkbox("Run Williams Analysis", value=True, key="run_williams")
+        if not run_williams:
+            st.info("Enable **Run Williams Analysis** above.")
+        else:
+            from prediction.WilliamsPredictor import (
+                analyse_stock, deterministic_projection, compound_projection,
+                williams_pct_r, williams_ad,
+            )
+
+            # ── Analyse all selected stocks ──────────────────────────
+            _w_prog = st.progress(0)
+            _w_status = st.empty()
+            w_results = {}
+            for _wi, t in enumerate(selected):
+                _w_prog.progress((_wi + 1) / len(selected))
+                _w_status.caption(f"⏳ Williams analysis: {_wi + 1} / {len(selected)} — {t}")
+                if _wi > 0:
+                    time.sleep(0.4 + random.uniform(0, 0.3))
+                h = load_history(t, "2y")
+                if h.empty:
+                    continue
+                res = analyse_stock(h, ticker=t)
+                if res:
+                    w_results[t] = res
+            _w_prog.empty()
+            _w_status.caption(f"✅ Williams analysis: {len(w_results)} / {len(selected)}")
+
+            if not w_results:
+                st.warning("No Williams results available.")
+            else:
+                # ── Rankings Table ────────────────────────────────────
+                st.markdown("### 🏆 Williams Ranking — Top Trading Candidates")
+                st.caption(
+                    "Ranked by composite Williams Score (0-100). "
+                    "Higher = stronger momentum + contrarian buy signal."
+                )
+                rank_rows = []
+                for t, r in sorted(w_results.items(),
+                                   key=lambda x: x[1]["score"]["composite"],
+                                   reverse=True):
+                    sc = r["score"]
+                    brk = r["breakout"]
+                    brk_label = f"{'🟢' if brk['direction']=='bullish' else '🔴' if brk['direction']=='bearish' else '⚪'} {brk['direction'].title()}"
+                    rank_rows.append({
+                        "Ticker": t,
+                        "Price ($)": r["current_price"],
+                        "Williams %R": r["williams_r"],
+                        "A/D Trend": r["ad_slope"],
+                        "Breakout": brk_label,
+                        "Sentiment": r["sentiment"]["signal"].replace("_", " ").title(),
+                        "RSI": r["sentiment"]["rsi"],
+                        "Season Score": r["seasonality"]["cycle_score"],
+                        "Williams Score": sc["composite"],
+                        "Signal": sc["recommendation"],
+                    })
+                df_rank = pd.DataFrame(rank_rows)
+
+                def _w_color(val):
+                    if val in ("STRONG BUY",):
+                        return "background-color:#c6efce;color:#276221;font-weight:bold"
+                    if val in ("BUY",):
+                        return "background-color:#d5f5e3;color:#276221"
+                    if val in ("HOLD",):
+                        return "background-color:#ffeb9c;color:#9c5700"
+                    if val in ("SELL",):
+                        return "background-color:#fce4ec;color:#9c0006"
+                    if val in ("STRONG SELL",):
+                        return "background-color:#ffc7ce;color:#9c0006;font-weight:bold"
+                    return ""
+
+                st.dataframe(
+                    df_rank.style.map(_w_color, subset=["Signal"]),
+                    use_container_width=True, hide_index=True,
+                )
+
+                # ── Score Breakdown Bar Chart ─────────────────────────
+                st.markdown("### 📊 Williams Score Breakdown")
+                top_n = sorted(w_results.items(),
+                               key=lambda x: x[1]["score"]["composite"], reverse=True)[:15]
+                brk_tickers = [t for t, _ in top_n]
+                brk_components = {
+                    "Williams %R": [w_results[t]["score"]["wr_score"] for t in brk_tickers],
+                    "A/D Trend": [w_results[t]["score"]["ad_score"] for t in brk_tickers],
+                    "Breakout": [w_results[t]["score"]["breakout_score"] for t in brk_tickers],
+                    "Seasonality": [w_results[t]["score"]["seasonality_score"] for t in brk_tickers],
+                    "Sentiment": [w_results[t]["score"]["sentiment_score"] for t in brk_tickers],
+                }
+                fig_brk = go.Figure()
+                colors = ["#3498db", "#2ecc71", "#e74c3c", "#f39c12", "#9b59b6"]
+                for idx, (comp_name, vals) in enumerate(brk_components.items()):
+                    fig_brk.add_trace(go.Bar(
+                        name=comp_name, x=brk_tickers, y=vals,
+                        marker_color=colors[idx % len(colors)]
+                    ))
+                fig_brk.update_layout(
+                    barmode="group", height=420, template="plotly_white",
+                    yaxis_title="Component Score", xaxis_title="Ticker",
+                    legend=dict(orientation="h", y=1.12)
+                )
+                st.plotly_chart(fig_brk, use_container_width=True)
+
+                # ── Top 5 Detailed Charts ─────────────────────────────
+                st.markdown("### 🔍 Top 5 — Detailed Williams Charts")
+                top5 = sorted(w_results.items(),
+                              key=lambda x: x[1]["score"]["composite"], reverse=True)[:5]
+
+                for t, r in top5:
+                    sc = r["score"]
+                    bc = "#2ecc71" if sc["composite"] >= 60 else "#f39c12" if sc["composite"] >= 45 else "#e74c3c"
+                    with st.expander(
+                        f"{'🟢' if sc['composite']>=60 else '🟡' if sc['composite']>=45 else '🔴'} "
+                        f"{t}  |  Score: {sc['composite']}/100  |  {sc['recommendation']}  |  ${r['current_price']:.2f}",
+                        expanded=True
+                    ):
+                        # Score bar
+                        sp = int(sc["composite"])
+                        st.markdown(
+                            f'<div style="background:#eee;border-radius:8px;height:30px;width:100%;margin-bottom:12px">'
+                            f'<div style="background:{bc};border-radius:8px;height:30px;width:{sp}%;'
+                            f'display:flex;align-items:center;justify-content:center;color:white;font-weight:bold">'
+                            f'{sp}/100 — {sc["recommendation"]}</div></div>',
+                            unsafe_allow_html=True,
+                        )
+
+                        # Metrics row
+                        m1, m2, m3, m4, m5 = st.columns(5)
+                        m1.metric("Williams %R", f"{r['williams_r']:.0f}")
+                        m2.metric("ATR", f"${r['atr']:.2f}")
+                        m3.metric("RSI", f"{r['sentiment']['rsi']:.0f}")
+                        m4.metric("Avg Monthly", f"{r['avg_monthly_return_pct']:.1f}%")
+                        m5.metric("Ann. Vol", f"{r['annualised_volatility_pct']:.0f}%")
+
+                        # Williams %R + A/D dual chart
+                        wr_s = r["williams_r_series"].dropna().tail(120)
+                        ad_s = r["williams_ad_series"].dropna().tail(120)
+                        from plotly.subplots import make_subplots
+                        fig_w = make_subplots(
+                            rows=2, cols=1, shared_xaxes=True,
+                            subplot_titles=["Williams %R (14-day)", "Accumulation / Distribution"],
+                            vertical_spacing=0.08, row_heights=[0.5, 0.5]
+                        )
+                        # %R
+                        fig_w.add_trace(go.Scatter(
+                            x=wr_s.index, y=wr_s.values, mode="lines",
+                            line=dict(color="#3498db", width=1.5), name="Williams %R"
+                        ), row=1, col=1)
+                        fig_w.add_hline(y=-20, line_dash="dash", line_color="red",
+                                        annotation_text="Overbought (-20)", row=1, col=1)
+                        fig_w.add_hline(y=-80, line_dash="dash", line_color="green",
+                                        annotation_text="Oversold (-80)", row=1, col=1)
+                        fig_w.add_hrect(y0=-100, y1=-80, fillcolor="green", opacity=0.07, row=1, col=1)
+                        fig_w.add_hrect(y0=-20, y1=0, fillcolor="red", opacity=0.07, row=1, col=1)
+                        # A/D
+                        fig_w.add_trace(go.Scatter(
+                            x=ad_s.index, y=ad_s.values, mode="lines",
+                            line=dict(color="#2ecc71", width=1.5), name="A/D Line"
+                        ), row=2, col=1)
+                        fig_w.update_layout(height=520, template="plotly_white",
+                                            showlegend=False)
+                        st.plotly_chart(fig_w, use_container_width=True)
+
+                        # Seasonality bar chart
+                        seas = r["seasonality"]
+                        if seas["monthly_returns"]:
+                            months_list = list(range(1, 13))
+                            month_names = ["Jan","Feb","Mar","Apr","May","Jun",
+                                           "Jul","Aug","Sep","Oct","Nov","Dec"]
+                            vals = [seas["monthly_returns"].get(m, 0) for m in months_list]
+                            cur_m = pd.Timestamp.now().month
+                            bar_colors = ["#3498db" if m != cur_m else "#e74c3c" for m in months_list]
+                            fig_seas = go.Figure(go.Bar(
+                                x=month_names, y=vals, marker_color=bar_colors,
+                                text=[f"{v:.1f}%" for v in vals], textposition="outside"
+                            ))
+                            fig_seas.update_layout(
+                                title="Monthly Seasonality (avg return %)",
+                                height=320, template="plotly_white",
+                                yaxis_title="Avg Return %"
+                            )
+                            st.plotly_chart(fig_seas, use_container_width=True)
+
+                        # Breakout & Sentiment info
+                        brk = r["breakout"]
+                        sent = r["sentiment"]
+                        info_cols = st.columns(2)
+                        with info_cols[0]:
+                            st.markdown("**Breakout Status**")
+                            if brk["breakout"]:
+                                emoji = "🟢" if brk["direction"] == "bullish" else "🔴"
+                                st.success(f"{emoji} **{brk['direction'].upper()} BREAKOUT** — Strength: {brk['strength']:.1%}")
+                            else:
+                                st.info("⚪ No breakout detected — consolidation phase")
+                        with info_cols[1]:
+                            st.markdown("**Sentiment / Crowd Position**")
+                            if "extreme" in sent["signal"]:
+                                st.warning(f"⚠️ **{sent['signal'].replace('_',' ').upper()}** — RSI: {sent['rsi']:.0f} — Contrarian opportunity!")
+                            else:
+                                st.info(f"Sentiment: {sent['signal'].title()} — RSI: {sent['rsi']:.0f}")
+
+                # ── $10K → $1M Compounding Simulator ──────────────────
+                st.markdown("---")
+                st.markdown("### 💰 $10K → $1M Compounding Simulator")
+                st.caption(
+                    "Larry Williams turned $10K into $1.1M in 12 months using aggressive compounding. "
+                    "This simulator shows what's needed — and how your top stocks could perform."
+                )
+
+                sim_cols = st.columns(4)
+                initial_cap = sim_cols[0].number_input("Starting Capital ($)", value=10000, step=1000, key="w_cap")
+                target_val = sim_cols[1].number_input("Target ($)", value=1000000, step=100000, key="w_target")
+                sim_months = sim_cols[2].number_input("Months", value=12, min_value=1, max_value=60, key="w_months")
+                trades_pm = sim_cols[3].number_input("Trades/Month", value=10, min_value=1, max_value=50, key="w_trades")
+
+                sim_cols2 = st.columns(3)
+                win_rate = sim_cols2[0].slider("Win Rate %", 40, 80, 58, key="w_winrate") / 100
+                risk_pct = sim_cols2[1].slider("Risk per Trade %", 1, 15, 5, key="w_risk")
+                avg_trade = sim_cols2[2].slider("Avg Win %", 1, 30, 8, key="w_avgtrade")
+
+                # Required monthly return
+                req = deterministic_projection(0, initial_cap, sim_months, target_val)
+                st.info(f"📐 To go from **${initial_cap:,.0f}** → **${target_val:,.0f}** in {sim_months} months, "
+                        f"you need **{req['required_monthly_return_pct']:.1f}% compound monthly return**.")
+
+                # Run simulation
+                import numpy as np
+                np_seed = st.checkbox("Fix random seed (reproducible)", value=True, key="w_seed")
+                if np_seed:
+                    np.random.seed(42)
+                sim = compound_projection(
+                    avg_trade_return_pct=avg_trade,
+                    trades_per_month=trades_pm,
+                    win_rate=win_rate,
+                    risk_per_trade_pct=risk_pct,
+                    initial_capital=initial_cap,
+                    months=sim_months,
+                    target=target_val,
+                )
+
+                # Equity curve chart
+                df_curve = pd.DataFrame(sim["curve"])
+                fig_eq = go.Figure()
+                fig_eq.add_trace(go.Scatter(
+                    x=df_curve["month"], y=df_curve["equity"],
+                    mode="lines+markers", name="Portfolio Value",
+                    line=dict(color="#2ecc71" if sim["target_reached"] else "#e74c3c", width=3),
+                    fill="tozeroy", fillcolor="rgba(46,204,113,0.1)" if sim["target_reached"] else "rgba(231,76,60,0.1)",
+                ))
+                fig_eq.add_hline(y=target_val, line_dash="dash", line_color="gold", line_width=2,
+                                 annotation_text=f"Target: ${target_val:,.0f}")
+                fig_eq.update_layout(
+                    title="Equity Curve — Williams Compounding Strategy",
+                    xaxis_title="Month", yaxis_title="Portfolio Value ($)",
+                    height=480, template="plotly_white",
+                    yaxis_type="log",
+                )
+                st.plotly_chart(fig_eq, use_container_width=True)
+
+                # Results
+                r1, r2, r3, r4 = st.columns(4)
+                r1.metric("Final Equity", f"${sim['final_equity']:,.0f}")
+                r2.metric("Total Return", f"{sim['total_return_pct']:,.0f}%")
+                r3.metric("Target Reached", "✅ YES" if sim["target_reached"] else "❌ NO")
+                r4.metric("Required Monthly", f"{sim['required_monthly_return_pct']:.1f}%")
+
+                if sim["target_reached"]:
+                    st.success(f"🎉 With these parameters, **${initial_cap:,.0f} → ${sim['final_equity']:,.0f}** in {sim_months} months!")
+                else:
+                    st.warning(
+                        f"With current settings, portfolio reaches **${sim['final_equity']:,.0f}** — "
+                        f"short of ${target_val:,.0f}. Try increasing win rate, avg win %, or trades/month."
+                    )
+
+                # ── Per-Stock Projection ──────────────────────────────
+                st.markdown("### 📈 Per-Stock Growth Potential (Deterministic)")
+                st.caption("Based on each stock's historical average monthly return, compounded over the chosen period.")
+                proj_rows = []
+                for t, r in sorted(w_results.items(),
+                                   key=lambda x: x[1]["avg_monthly_return_pct"], reverse=True):
+                    proj = deterministic_projection(
+                        r["avg_monthly_return_pct"], initial_cap, sim_months, target_val
+                    )
+                    proj_rows.append({
+                        "Ticker": t,
+                        "Avg Monthly %": r["avg_monthly_return_pct"],
+                        "Williams Score": r["score"]["composite"],
+                        f"${initial_cap:,.0f} → (in {sim_months}mo)": f"${proj['final_equity']:,.0f}",
+                        "Total Return %": f"{proj['total_return_pct']:,.1f}%",
+                        "Target?": "✅" if proj["target_reached"] else "❌",
+                    })
+                df_proj = pd.DataFrame(proj_rows)
+                st.dataframe(df_proj, use_container_width=True, hide_index=True)
+
+    except Exception as e:
+        st.error(f"Williams Prediction error: {e}")
