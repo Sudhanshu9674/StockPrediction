@@ -4,6 +4,8 @@ import os
 import smtplib
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
 
@@ -40,12 +42,23 @@ class StockAnalysisRunner:
         self.mapping_file = NAME_MAPPING
         self.pdf_paths = []
         self.stock_name_cache = {}
+        self._cache_lock = threading.Lock()
+        # Worker pool size: small enough to be polite to yfinance / web scrapers,
+        # large enough to overlap network latency. 8 is a good empirical sweet
+        # spot — beyond that we hit Yahoo rate-limits.
+        self.max_workers = int(os.environ.get("STOCK_RUNNER_WORKERS", "8"))
         self.logger = get_logger(__name__)
 
     def get_stock_name_cached(self, stock_symbol):
-        if stock_symbol not in self.stock_name_cache:
-            self.stock_name_cache[stock_symbol] = StockName.get_stock_name(stock_symbol)
-        return self.stock_name_cache[stock_symbol]
+        with self._cache_lock:
+            cached = self.stock_name_cache.get(stock_symbol)
+        if cached is not None:
+            return cached
+        # Fetch outside the lock so a slow lookup doesn't serialize all workers.
+        name = StockName.get_stock_name(stock_symbol)
+        with self._cache_lock:
+            self.stock_name_cache.setdefault(stock_symbol, name)
+        return name
 
     def get_stock_data_for_last_5_years(self, stock_symbol):
         return yf.Ticker(stock_symbol).history(period="5y")
@@ -125,129 +138,170 @@ class StockAnalysisRunner:
         except smtplib.SMTPException as e:
             self.logger.error(f"Error sending email: {e}")
 
+    def _process_symbol(self, stock_symbol, generator, sector_fetcher,
+                        overprice_check, current_year):
+        """Compute everything for one ticker.
+
+        Returns ``(text_section, record_or_None, pdf_path_or_None)``. Network
+        and PDF rendering happen here, so this is what the thread pool runs.
+        """
+        lines = [f"\n{'-' * 20} {stock_symbol} {'-' * 20}"]
+        stock_name = self.get_stock_name_cached(stock_symbol)
+        ticker = yf.Ticker(stock_symbol)
+
+        try:
+            stock_data = ticker.history(period='max')
+            if stock_data.empty:
+                raise IndexError("empty history")
+            # Reuse the max-period frame for the live price — saves a second
+            # yfinance round-trip per ticker (≈ N × ~0.3 s for N symbols).
+            current_price = float(stock_data['Close'].iloc[-1])
+        except IndexError:
+            self.logger.warning(f"Stock {stock_symbol} not found or delisted.")
+            lines.append(f"Stock {stock_symbol} not found or might be delisted.")
+            return "\n".join(lines) + "\n", None, None
+
+        lines.append(f"Stock Data for: {stock_name} - '{stock_symbol}'")
+        lines.append(f"Current stock price: {stock_symbol} - ${current_price:.2f}")
+
+        stock_eps = generator.eps_generator(stock_symbol)
+        pe_ratio = generator.pe_ratio_generator(stock_symbol)
+        lines.append(f"The P/E ratio for {stock_symbol} is: {pe_ratio} and stock ESP is: {stock_eps}")
+
+        sector_ratio = sector_fetcher.stock_sector_ratio(stock_symbol)
+        lines.append(f"The P/E ratio {sector_fetcher._get_sector(stock_symbol)} sector - {sector_ratio}")
+
+        if sector_ratio is not None:
+            verify_stock = overprice_check.is_overpriced(current_price, stock_eps, sector_ratio)
+        else:
+            verify_stock = "Valuation check unavailable (sector P/E not found)"
+        lines.append(f"{stock_symbol} - {verify_stock}")
+
+        split_data = stock_data[stock_data['Stock Splits'] > 0.0]
+        split_count = len(split_data)
+        cumulative_factor = float(split_data['Stock Splits'].prod()) if split_count else 1.0
+        lines.append(f"{split_count} - Times Stock Split")
+
+        result = current_price * cumulative_factor if split_count else current_price
+        lines.append(f"If not split, the price: ${result:.2f}")
+
+        dividends_total = stock_data['Dividends'].sum()
+        lines.append(f"Dividends total: ${dividends_total:.2f}")
+
+        yearly_data = {}
+        idx = stock_data.index
+        if hasattr(idx, 'tz') and idx.tz is not None:
+            idx = idx.tz_localize(None)
+        for i in range(4):
+            year = current_year - i
+            try:
+                year_data = stock_data[idx.year == year]
+                if not year_data.empty:
+                    yearly_data[year] = {
+                        "high": year_data['High'].max(),
+                        "low": year_data['Low'].min(),
+                    }
+                else:
+                    self.logger.debug(f"No data for {stock_symbol} for year {year}")
+            except Exception as e:
+                self.logger.error(f"Error processing {stock_symbol} for year {year}: {e}")
+
+        for year, data in yearly_data.items():
+            difference = data["high"] - data["low"]
+            if year == current_year:
+                lines.append(f"Current year high: ${data['high']:.2f}, Current year low: ${data['low']:.2f}")
+            else:
+                lines.append(f"Year {year} high: ${data['high']:.2f}, low: ${data['low']:.2f}, difference: ${difference:.2f}")
+
+        if not yearly_data or current_year not in yearly_data:
+            self.logger.warning(f"Insufficient yearly data for {stock_symbol}, skipping recommendation.")
+            return "\n".join(lines) + "\n", None, None
+
+        this_year_high = yearly_data[current_year]["high"]
+        this_year_low = yearly_data[current_year]["low"]
+        difference_this_year = this_year_high - current_price
+        difference_high_low = this_year_high - this_year_low
+        mean_difference = sum(d["high"] - d["low"] for d in yearly_data.values()) / len(yearly_data)
+        lines.append(f"Mean difference (average of yearly high/low differences): ${mean_difference:.2f}")
+
+        if difference_this_year >= mean_difference:
+            if split_count:
+                lines.append(f"Great time to buy {stock_symbol}: diff ${difference_this_year:.2f} >= mean ${mean_difference:.2f} with splits.")
+            elif self.is_stock_linear(stock_data):
+                lines.append(f"Great time to buy {stock_symbol}: strong linear trend.")
+            else:
+                lines.append(f"Check {stock_symbol} more closely: chart is not linear.")
+        elif difference_this_year > difference_high_low:
+            lines.append(f"Good time to buy {stock_symbol}: diff ${difference_this_year:.2f} > high/low ${difference_high_low:.2f}")
+        else:
+            lines.append(f"{stock_symbol} - diff ${difference_this_year:.2f} not greater than mean ${mean_difference:.2f}")
+
+        fig = go.Figure(data=[go.Scatter(x=stock_data.index, y=stock_data['Close'], mode='lines')])
+        fig.add_trace(go.Scatter(x=[stock_data.index[-1]], y=[current_price],
+                                 mode='markers', marker=dict(color='red', size=10), name='Current Price'))
+        fig.update_layout(title=f'{stock_symbol} Stock Price History',
+                          xaxis_title='Date', yaxis_title='Close Price ($)')
+
+        record = {
+            "Company": stock_name,
+            "Ticker": stock_symbol,
+            "Current Price": round(float(current_price), 2),
+            "High Price": round(float(this_year_high), 2),
+            "Low Price": round(float(this_year_low), 2),
+            "Dividends": round(float(dividends_total), 2),
+            "P/E Ratio": pe_ratio if isinstance(pe_ratio, (int, float)) else None,
+            "EPS": stock_eps if isinstance(stock_eps, (int, float)) else None,
+        }
+        pdf_path = self.save_plotly_fig_to_pdf(fig, stock_symbol)
+        return "\n".join(lines) + "\n", record, pdf_path
+
     def get_stock_data(self):
-        output_str = ""
         stock_records = []  # accumulate data for TableGenerate.from_data()
         generator = PERatioGenerator(stock_symbols=[], name_mapping_file=self.mapping_file)
         sector_fetcher = SectorDataFetcher()
         overprice_check = StockOverpriceVerifier()
-        for stock_symbol in self.stock_symbols:
-            output_str += f"\n{'-' * 20} {stock_symbol} {'-' * 20}\n"
+        current_year = datetime.datetime.now().year
 
-            stock_name = self.get_stock_name_cached(stock_symbol)
-            ticker = yf.Ticker(stock_symbol)
+        # Ensure the output directory exists once, before fan-out, so worker
+        # threads don't race on mkdir.
+        self.pdf_output.mkdir(parents=True, exist_ok=True)
 
-            try:
-                stock_data = ticker.history(period='max')
-                current_price = ticker.history(period='1d')['Close'].iloc[0]
-            except IndexError:
-                self.logger.warning(f"Stock {stock_symbol} not found or delisted.")
-                output_str += f"Stock {stock_symbol} not found or might be delisted.\n"
-                continue
-
-            output_str += f"Stock Data for: {stock_name} - '{stock_symbol}'\n"
-            output_str += f"Current stock price: {stock_symbol} - ${current_price:.2f}\n"
-
-            stock_eps = generator.eps_generator(stock_symbol)
-            pe_ratio = generator.pe_ratio_generator(stock_symbol)
-            output_str += f"The P/E ratio for {stock_symbol} is: {pe_ratio} and stock ESP is: {stock_eps}\n"
-
-            sector_ratio = sector_fetcher.stock_sector_ratio(stock_symbol)
-            output_str += f"The P/E ratio {sector_fetcher._get_sector(stock_symbol)} sector - {sector_ratio}\n"
-
-            if sector_ratio is not None:
-                verify_stock = overprice_check.is_overpriced(current_price, stock_eps, sector_ratio)
-            else:
-                verify_stock = "Valuation check unavailable (sector P/E not found)"
-            output_str += f"{stock_symbol} - {verify_stock}\n"
-
-            split_data = stock_data[stock_data['Stock Splits'] > 0.0]
-            split_count = len(split_data)
-            # Cumulative multiplier = product of all split ratios (2:1 then 4:1 = 8x total)
-            cumulative_factor = 1.0
-            for f in split_data['Stock Splits']:
-                cumulative_factor *= f
-            output_str += f"{split_count} - Times Stock Split\n"
-
-            result = current_price * cumulative_factor if split_count else current_price
-            output_str += f"If not split, the price: ${result:.2f}\n"
-
-            dividends_total = stock_data['Dividends'].sum()
-            output_str += f"Dividends total: ${dividends_total:.2f}\n"
-
-            current_year = datetime.datetime.now().year
-            yearly_data = {}
-            # Normalize index to tz-naive for year filtering
-            idx = stock_data.index
-            if hasattr(idx, 'tz') and idx.tz is not None:
-                idx = idx.tz_localize(None)
-            for i in range(4):
-                year = current_year - i
+        # Per-ticker work is dominated by yfinance round-trips and plotly→PDF
+        # rendering — both release the GIL, so a thread pool is the right
+        # tool. Aggregate in original symbol order so the report is stable.
+        results: dict[str, tuple[str, dict | None, Path | None]] = {}
+        worker_count = max(1, min(self.max_workers, len(self.stock_symbols)))
+        with ThreadPoolExecutor(max_workers=worker_count) as ex:
+            futs = {
+                ex.submit(self._process_symbol, sym, generator, sector_fetcher,
+                          overprice_check, current_year): sym
+                for sym in self.stock_symbols
+            }
+            for fut in as_completed(futs):
+                sym = futs[fut]
                 try:
-                    year_data = stock_data[idx.year == year]
-                    if not year_data.empty:
-                        yearly_data[year] = {
-                            "high": year_data['High'].max(),
-                            "low": year_data['Low'].min()
-                        }
-                    else:
-                        self.logger.debug(f"No data for {stock_symbol} for year {year}")
+                    results[sym] = fut.result()
                 except Exception as e:
-                    self.logger.error(f"Error processing {stock_symbol} for year {year}: {e}")
-                    continue
+                    self.logger.error(f"Failed processing {sym}: {e}")
+                    results[sym] = (
+                        f"\n{'-' * 20} {sym} {'-' * 20}\n[Failed: {e}]\n",
+                        None,
+                        None,
+                    )
 
-            for year, data in yearly_data.items():
-                difference = data["high"] - data["low"]
-                if year == current_year:
-                    output_str += f"Current year high: ${data['high']:.2f}, Current year low: ${data['low']:.2f}\n"
-                else:
-                    output_str += f"Year {year} high: ${data['high']:.2f}, low: ${data['low']:.2f}, difference: ${difference:.2f}\n"
+        output_parts = []
+        for sym in self.stock_symbols:
+            text, record, pdf_path = results.get(sym, ("", None, None))
+            output_parts.append(text)
+            if record is not None:
+                stock_records.append(record)
+            if pdf_path is not None:
+                self.pdf_paths.append(pdf_path)
+        output_str = "".join(output_parts)
 
-            if not yearly_data or current_year not in yearly_data:
-                self.logger.warning(f"Insufficient yearly data for {stock_symbol}, skipping recommendation.")
-                continue
-
-            this_year_high = yearly_data[current_year]["high"]
-            this_year_low = yearly_data[current_year]["low"]
-            difference_this_year = this_year_high - current_price
-            difference_high_low = this_year_high - this_year_low
-            mean_difference = sum(d["high"] - d["low"] for d in yearly_data.values()) / len(yearly_data)
-            output_str += f"Mean difference (average of yearly high/low differences): ${mean_difference:.2f}\n"
-
-            if difference_this_year >= mean_difference:
-                if split_count:
-                    output_str += f"Great time to buy {stock_symbol}: diff ${difference_this_year:.2f} >= mean ${mean_difference:.2f} with splits.\n"
-                elif self.is_stock_linear(stock_data):
-                    output_str += f"Great time to buy {stock_symbol}: strong linear trend.\n"
-                else:
-                    output_str += f"Check {stock_symbol} more closely: chart is not linear.\n"
-            elif difference_this_year > difference_high_low:
-                output_str += f"Good time to buy {stock_symbol}: diff ${difference_this_year:.2f} > high/low ${difference_high_low:.2f}\n"
-            else:
-                output_str += f"{stock_symbol} - diff ${difference_this_year:.2f} not greater than mean ${mean_difference:.2f}\n"
-
-            fig = go.Figure(data=[go.Scatter(x=stock_data.index, y=stock_data['Close'], mode='lines')])
-            fig.add_trace(go.Scatter(x=[stock_data.index[-1]], y=[current_price],
-                                     mode='markers', marker=dict(color='red', size=10), name='Current Price'))
-            fig.update_layout(title=f'{stock_symbol} Stock Price History',
-                              xaxis_title='Date', yaxis_title='Close Price ($)')
-
-            # Accumulate structured data directly — avoids PDF roundtrip
-            stock_records.append({
-                "Company": stock_name,
-                "Ticker": stock_symbol,
-                "Current Price": round(float(current_price), 2),
-                "High Price": round(float(this_year_high), 2),
-                "Low Price": round(float(this_year_low), 2),
-                "Dividends": round(float(dividends_total), 2),
-                "P/E Ratio": pe_ratio if isinstance(pe_ratio, (int, float)) else None,
-                "EPS": stock_eps if isinstance(stock_eps, (int, float)) else None,
-            })
-
-            self.pdf_output.mkdir(parents=True, exist_ok=True)
-            self.generate_pdf(output_str, self.pdf_output / "stock_report.pdf")
-            pdf_path = self.save_plotly_fig_to_pdf(fig, stock_symbol)
-            self.pdf_paths.append(pdf_path)
+        # Single text report covering every ticker — written once after the
+        # parallel fan-in so we don't overwrite each prior ticker's section.
+        self.generate_pdf(output_str, self.pdf_output / "stock_report.pdf")
 
         self.logger.info("Stock data collection complete.")
 

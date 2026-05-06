@@ -52,6 +52,11 @@ from dashboard_utils import (
     validate_selected_symbols,
 )
 from prediction._shared import apply_momentum_overlay, compute_momentum
+from top_stocks import (
+    SP500_WIKI_URL,
+    load_sp500_universe,
+    screen_top_stocks,
+)
 
 st.set_page_config(
     page_title="Stock Prediction Pro",
@@ -222,8 +227,6 @@ def get_top_stocks_screen_result(
     final_moat_weight: float = 35.0,
 ) -> tuple[dict, str]:
     try:
-        from top_stocks import load_sp500_universe, screen_top_stocks
-
         universe, source = load_sp500_universe()
         result = screen_top_stocks(
             universe,
@@ -479,10 +482,84 @@ def _clr_pct(val):
     return "background-color:#ffc7ce;color:#9c0006"
 
 
+def _fmt_mcap(val):
+    if not isinstance(val, (int, float)) or pd.isna(val):
+        return "N/A"
+    if val >= 1e12:
+        return f"${val/1e12:.2f}T"
+    if val >= 1e9:
+        return f"${val/1e9:.1f}B"
+    if val >= 1e6:
+        return f"${val/1e6:.0f}M"
+    return f"${val:,.0f}"
+
+
+def _fmt_div(val):
+    if not isinstance(val, (int, float)) or pd.isna(val):
+        return "—"
+    return f"{val:.2f}%"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _top_price_gainers(symbols: tuple, period: str, min_len: int, start_label: str) -> pd.DataFrame:
+    """Fetch returns over `period` for `symbols`, return the top 50 by % change.
+
+    Defined at module scope so the @st.cache_data key is stable across reruns —
+    nesting it inside an `if` block churned the cache every render.
+    """
+    def _fetch_one(sym: str) -> dict | None:
+        try:
+            tk, hist = yf_history_safe(sym, period=period)
+            if hist.empty or len(hist) < min_len:
+                return None
+            hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
+            close = hist["Close"].dropna()
+            if len(close) < min_len:
+                return None
+            start_price = float(close.iloc[0])
+            end_price = float(close.iloc[-1])
+            pct_change = (end_price - start_price) / start_price * 100
+            info = tk.info or {}
+            mcap = info.get("marketCap", None)
+            div_yield = info.get("dividendYield", None)
+            return {
+                "Ticker": sym,
+                "Market Cap": mcap,
+                "Dividend Yield (%)": round(div_yield * 100, 2) if isinstance(div_yield, (int, float)) else None,
+                start_label: round(start_price, 2),
+                "Current Price ($)": round(end_price, 2),
+                "Change ($)": round(end_price - start_price, 2),
+                "Change (%)": round(pct_change, 1),
+            }
+        except Exception:
+            return None
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = {ex.submit(_fetch_one, s): s for s in symbols}
+        for f in as_completed(futs):
+            r = f.result()
+            if r is not None:
+                rows.append(r)
+
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows).sort_values("Change (%)", ascending=False).head(50).reset_index(drop=True)
+    df.index = df.index + 1  # 1-based rank
+    df.index.name = "Rank"
+    return df
+
+
 def _par(fn, items, *args, n=6):
     """Run fn(item, *args) in parallel threads."""
+    items = list(items)
+    if not items:
+        return {}
+    # Don't spawn more workers than tasks — avoids thread-creation overhead
+    # for small selections (e.g. one ticker).
+    workers = max(1, min(n, len(items)))
     out = {}
-    with ThreadPoolExecutor(max_workers=n) as ex:
+    with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(fn, it, *args): it for it in items}
         for f in as_completed(futs):
             out[futs[f]] = f.result()
@@ -491,15 +568,17 @@ def _par(fn, items, *args, n=6):
 
 def _par_progress(fn, items, *args, n=6, label="items"):
     """Run fn(item, *args) in parallel with a visible progress bar."""
+    items = list(items)
     total = len(items)
     if total == 0:
         return {}
+    workers = max(1, min(n, total))
     progress_bar = st.progress(0)
     status_text = st.empty()
     out = {}
     done = 0
     status_text.caption(f"⏳ Loading {label}: 0 / {total}")
-    with ThreadPoolExecutor(max_workers=n) as ex:
+    with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(fn, it, *args): it for it in items}
         for f in as_completed(futs):
             out[futs[f]] = f.result()
@@ -548,7 +627,10 @@ def _prewarm_all_tabs(symbols: list[str]) -> None:
         f"⚡ Pre-loading {total} fetches in parallel — every tab will open instantly when this finishes…"
     )
     done = 0
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    # Cap workers at task count: avoid spinning idle threads when, say, the
+    # user picked one ticker and Prophet/ARIMA/Master are all off.
+    workers = max(1, min(6, total))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(fn) for _, fn in tasks]
         for _ in as_completed(futs):
             done += 1
@@ -558,8 +640,25 @@ def _prewarm_all_tabs(symbols: list[str]) -> None:
     status_text.caption(f"✅ Prefetch complete — {total} fetches cached, all tabs are instant.")
 
 
+_PREWARM_KEY = "_prewarm_fingerprint"
+
 if prewarm_all:
-    _prewarm_all_tabs(selected)
+    # Streamlit reruns the whole script on every widget interaction. Without
+    # this gate, _prewarm_all_tabs() spins up a ThreadPoolExecutor and re-renders
+    # the progress bar on every click, even when caches are already warm.
+    # Fingerprint = everything that influences the task list; if nothing has
+    # changed we skip the prewarm entirely.
+    _fingerprint = (
+        tuple(selected),
+        period,
+        bool(run_prophet),
+        bool(run_arima),
+        bool(run_master),
+        int(master_days) if run_master else None,
+    )
+    if st.session_state.get(_PREWARM_KEY) != _fingerprint:
+        _prewarm_all_tabs(selected)
+        st.session_state[_PREWARM_KEY] = _fingerprint
 
 
 # ======================================================================
@@ -918,75 +1017,13 @@ with tab_top_stocks:
         if not run_gainers:
             st.info("Enable **Run Top 50 Gainers** above.")
         else:
-            @st.cache_data(ttl=3600, show_spinner=False)
-            def _top_gainers_3y(symbols: tuple) -> pd.DataFrame:
-                """Fetch 3-year returns for all symbols and return top 50 (parallelised)."""
-                def _fetch_one(sym: str) -> dict | None:
-                    try:
-                        tk, hist = yf_history_safe(sym, period="3y")
-                        if hist.empty or len(hist) < 60:
-                            return None
-                        hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
-                        close = hist["Close"].dropna()
-                        if len(close) < 60:
-                            return None
-                        start_price = float(close.iloc[0])
-                        end_price = float(close.iloc[-1])
-                        pct_change = (end_price - start_price) / start_price * 100
-                        info = tk.info or {}
-                        mcap = info.get("marketCap", None)
-                        div_yield = info.get("dividendYield", None)
-                        return {
-                            "Ticker": sym,
-                            "Market Cap": mcap,
-                            "Dividend Yield (%)": round(div_yield * 100, 2) if isinstance(div_yield, (int, float)) else None,
-                            "Price 3Y Ago ($)": round(start_price, 2),
-                            "Current Price ($)": round(end_price, 2),
-                            "Change ($)": round(end_price - start_price, 2),
-                            "Change (%)": round(pct_change, 1),
-                        }
-                    except Exception:
-                        return None
-
-                rows = []
-                with ThreadPoolExecutor(max_workers=5) as ex:
-                    futs = {ex.submit(_fetch_one, s): s for s in symbols}
-                    for f in as_completed(futs):
-                        r = f.result()
-                        if r is not None:
-                            rows.append(r)
-
-                if not rows:
-                    return pd.DataFrame()
-                df = pd.DataFrame(rows).sort_values("Change (%)", ascending=False).head(50).reset_index(drop=True)
-                df.index = df.index + 1  # 1-based rank
-                df.index.name = "Rank"
-                return df
-
             with st.spinner("Fetching 3-year price data for S&P 500 universe..."):
-                from top_stocks import load_sp500_universe
                 universe_syms, _ = load_sp500_universe()
-                gainers_df = _top_gainers_3y(tuple(universe_syms))
+                gainers_df = _top_price_gainers(tuple(universe_syms), "3y", 60, "Price 3Y Ago ($)")
 
             if gainers_df.empty:
                 st.warning("Could not retrieve price data.")
             else:
-                def _fmt_mcap(val):
-                    if not isinstance(val, (int, float)) or pd.isna(val):
-                        return "N/A"
-                    if val >= 1e12:
-                        return f"${val/1e12:.2f}T"
-                    if val >= 1e9:
-                        return f"${val/1e9:.1f}B"
-                    if val >= 1e6:
-                        return f"${val/1e6:.0f}M"
-                    return f"${val:,.0f}"
-
-                def _fmt_div(val):
-                    if not isinstance(val, (int, float)) or pd.isna(val):
-                        return "—"
-                    return f"{val:.2f}%"
-
                 st.dataframe(
                     gainers_df.style.format({
                         "Market Cap": _fmt_mcap,
@@ -1012,79 +1049,17 @@ with tab_top_stocks:
         if not run_gainers_1y:
             st.info("Enable **Run Top 50 Gainers (1Y)** above.")
         else:
-            @st.cache_data(ttl=3600, show_spinner=False)
-            def _top_gainers_1y(symbols: tuple) -> pd.DataFrame:
-                """Fetch 1-year returns for all symbols and return top 50 (parallelised)."""
-                def _fetch_one(sym: str) -> dict | None:
-                    try:
-                        tk, hist = yf_history_safe(sym, period="1y")
-                        if hist.empty or len(hist) < 20:
-                            return None
-                        hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
-                        close = hist["Close"].dropna()
-                        if len(close) < 20:
-                            return None
-                        start_price = float(close.iloc[0])
-                        end_price = float(close.iloc[-1])
-                        pct_change = (end_price - start_price) / start_price * 100
-                        info = tk.info or {}
-                        mcap = info.get("marketCap", None)
-                        div_yield = info.get("dividendYield", None)
-                        return {
-                            "Ticker": sym,
-                            "Market Cap": mcap,
-                            "Dividend Yield (%)": round(div_yield * 100, 2) if isinstance(div_yield, (int, float)) else None,
-                            "Price 1Y Ago ($)": round(start_price, 2),
-                            "Current Price ($)": round(end_price, 2),
-                            "Change ($)": round(end_price - start_price, 2),
-                            "Change (%)": round(pct_change, 1),
-                        }
-                    except Exception:
-                        return None
-
-                rows = []
-                with ThreadPoolExecutor(max_workers=5) as ex:
-                    futs = {ex.submit(_fetch_one, s): s for s in symbols}
-                    for f in as_completed(futs):
-                        r = f.result()
-                        if r is not None:
-                            rows.append(r)
-
-                if not rows:
-                    return pd.DataFrame()
-                df = pd.DataFrame(rows).sort_values("Change (%)", ascending=False).head(50).reset_index(drop=True)
-                df.index = df.index + 1  # 1-based rank
-                df.index.name = "Rank"
-                return df
-
             with st.spinner("Fetching 1-year price data for S&P 500 universe..."):
-                from top_stocks import load_sp500_universe
                 universe_syms_1y, _ = load_sp500_universe()
-                gainers_1y_df = _top_gainers_1y(tuple(universe_syms_1y))
+                gainers_1y_df = _top_price_gainers(tuple(universe_syms_1y), "1y", 20, "Price 1Y Ago ($)")
 
             if gainers_1y_df.empty:
                 st.warning("Could not retrieve price data.")
             else:
-                def _fmt_mcap_1y(val):
-                    if not isinstance(val, (int, float)) or pd.isna(val):
-                        return "N/A"
-                    if val >= 1e12:
-                        return f"${val/1e12:.2f}T"
-                    if val >= 1e9:
-                        return f"${val/1e9:.1f}B"
-                    if val >= 1e6:
-                        return f"${val/1e6:.0f}M"
-                    return f"${val:,.0f}"
-
-                def _fmt_div_1y(val):
-                    if not isinstance(val, (int, float)) or pd.isna(val):
-                        return "—"
-                    return f"{val:.2f}%"
-
                 st.dataframe(
                     gainers_1y_df.style.format({
-                        "Market Cap": _fmt_mcap_1y,
-                        "Dividend Yield (%)": _fmt_div_1y,
+                        "Market Cap": _fmt_mcap,
+                        "Dividend Yield (%)": _fmt_div,
                         "Price 1Y Ago ($)": "${:.2f}",
                         "Current Price ($)": "${:.2f}",
                         "Change ($)": "${:+.2f}",
@@ -1127,7 +1102,6 @@ with tab_top_stocks:
             return changes
 
         with st.spinner("Loading S&P 500 membership changes..."):
-            from top_stocks import SP500_WIKI_URL
             changes_df = _load_sp500_changes()
 
         if changes_df.empty:

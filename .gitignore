@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Editor / atomic-write temp snapshots (VS Code etc.)
+*.tmp.*
+
 # C extensions
 *.so
 
