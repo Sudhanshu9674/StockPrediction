@@ -6,31 +6,28 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.mime.application import MIMEApplication
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from io import BytesIO
 from pathlib import Path
 
-import yfinance as yf
 import numpy as np
-from fpdf import FPDF
 import plotly.graph_objects as go
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.mime.application import MIMEApplication
 import plotly.io as pio
 import PyPDF2
-import pandas as pd
-from tabulate import tabulate
-
+from config import EMAIL_CFG, NAME_MAPPING, PDF_OUTPUT, STOCK_SYMBOLS
+from data_source import get_history
 from env_utils import load_project_env
-from config import STOCK_SYMBOLS, PDF_OUTPUT, NAME_MAPPING, EMAIL_CFG
-from logging_config import setup_logging, get_logger
-from stock_ratio.stock_name import StockName
+from fpdf import FPDF
+from logging_config import get_logger, setup_logging
+from prediction.StockPredictorTwelveMonth import StockPredictorTwelveMonth
 from stock_ratio.overpricedornot import StockOverpriceVerifier
 from stock_ratio.sector_pe_ratio import SectorDataFetcher
+from stock_ratio.stock_name import StockName
 from stock_ratio.stock_pe_ratio import PERatioGenerator
-from prediction.StockPredictorTwelveMonth import StockPredictorTwelveMonth
 from stock_ratio.TableGenerate import TableGenerate
-
+from tabulate import tabulate
 
 load_project_env()
 
@@ -43,10 +40,11 @@ class StockAnalysisRunner:
         self.pdf_paths = []
         self.stock_name_cache = {}
         self._cache_lock = threading.Lock()
-        # Worker pool size: small enough to be polite to yfinance / web scrapers,
-        # large enough to overlap network latency. 8 is a good empirical sweet
-        # spot — beyond that we hit Yahoo rate-limits.
-        self.max_workers = int(os.environ.get("STOCK_RUNNER_WORKERS", "8"))
+        # Worker pool size. Yahoo aggressively rate-limits concurrent requests,
+        # so we default low (2) to stay under the 429 threshold; the data layer
+        # also paces, backs off, and caches. Raise via STOCK_RUNNER_WORKERS only
+        # if you have a keyed API fallback configured (see data_source.py).
+        self.max_workers = int(os.environ.get("STOCK_RUNNER_WORKERS", "2"))
         self.logger = get_logger(__name__)
 
     def get_stock_name_cached(self, stock_symbol):
@@ -61,7 +59,7 @@ class StockAnalysisRunner:
         return name
 
     def get_stock_data_for_last_5_years(self, stock_symbol):
-        return yf.Ticker(stock_symbol).history(period="5y")
+        return get_history(stock_symbol, period="5y")
 
     def is_stock_linear(self, stock_data):
         """A stock is considered "linear" when its price track follows a straight
@@ -147,10 +145,9 @@ class StockAnalysisRunner:
         """
         lines = [f"\n{'-' * 20} {stock_symbol} {'-' * 20}"]
         stock_name = self.get_stock_name_cached(stock_symbol)
-        ticker = yf.Ticker(stock_symbol)
 
         try:
-            stock_data = ticker.history(period='max')
+            stock_data = get_history(stock_symbol, period='max')
             if stock_data.empty:
                 raise IndexError("empty history")
             # Reuse the max-period frame for the live price — saves a second
@@ -238,7 +235,7 @@ class StockAnalysisRunner:
 
         fig = go.Figure(data=[go.Scatter(x=stock_data.index, y=stock_data['Close'], mode='lines')])
         fig.add_trace(go.Scatter(x=[stock_data.index[-1]], y=[current_price],
-                                 mode='markers', marker=dict(color='red', size=10), name='Current Price'))
+                                 mode='markers', marker={"color": 'red', "size": 10}, name='Current Price'))
         fig.update_layout(title=f'{stock_symbol} Stock Price History',
                           xaxis_title='Date', yaxis_title='Close Price ($)')
 

@@ -54,6 +54,12 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+To also install the development/CI tooling (pytest + ruff):
+
+```bash
+pip install -r requirements-dev.txt
+```
+
 > **Note:** Prophet requires additional system dependencies. If the install fails:
 > ```bash
 > # Windows — install Visual C++ Build Tools first, then:
@@ -137,6 +143,28 @@ email:
 > Gmail requires an **App Password** (not your regular password).
 > Enable at: Google Account → Security → 2-Step Verification → App Passwords
 
+### Market Data & Rate Limits
+
+All price-history fetches go through [`stockdata/data_source.py`](stockdata/data_source.py),
+which uses **yfinance with a `curl_cffi` browser session + backoff + a 1-hour disk
+cache** as the keyless primary source. This is what prevents Yahoo "Too Many
+Requests (429)" errors.
+
+If you still hit rate limits (e.g. running the full 50-ticker batch repeatedly),
+set **any one** of these free-tier API keys as an environment variable and the
+data layer will automatically use it as a fallback when Yahoo throttles:
+
+```bash
+# Pick ONE (first found wins). All have free tiers.
+set TWELVEDATA_API_KEY=...      # twelvedata.com  (800 req/day)
+set FMP_API_KEY=...             # financialmodelingprep.com (250 req/day)
+set ALPHAVANTAGE_API_KEY=...    # alphavantage.co (25 req/day)
+```
+
+Tuning env vars (all optional): `STOCK_RUNNER_WORKERS` (default **2** — keep low to
+avoid 429s), `STOCK_CACHE_TTL` (cache seconds, default 3600, `0` disables),
+`STOCK_FETCH_RETRIES`, `STOCK_FETCH_MIN_INTERVAL`, `STOCK_CACHE_DIR`.
+
 ### Congressional Trading (QuiverQuant)
 
 The Congress Trades tab scrapes [QuiverQuant](https://www.quiverquant.com). Credentials are loaded from environment variables:
@@ -173,17 +201,37 @@ This will:
 
 ---
 
-## Running Tests
+## Running Tests & Linting
+
+Test discovery and the `pythonpath` are configured in `pyproject.toml`, so a bare
+`pytest` works from the project root:
 
 ```bash
-pytest stockdata/tests/ -v
+pytest                  # full suite
+pytest -m "not perf"    # skip the slower performance-regression tests
+pytest -m perf          # only the performance tests
 ```
 
-Test files:
-- `test_config.py` — config loader
+Lint with ruff (config also in `pyproject.toml`):
+
+```bash
+ruff check stockdata app.py conftest.py
+ruff check . --fix      # auto-fix the safe findings
+```
+
+Both run automatically in CI (`.github/workflows/ci.yml`) on every push/PR across
+Python 3.11 and 3.12.
+
+Test suite (124 functional tests + 13 perf tests):
+- `test_config.py` — config loader & validation
 - `test_arima_predictor.py` — ARIMA forecast shape/types
+- `test_master_predictor.py` — XGBoost Master Predictor
 - `test_overpricedornot.py` — P/E valuation logic
 - `test_pe_ratio.py` — P/E ratio scraper
+- `test_dashboard_utils.py` — dashboard helper functions
+- `test_main_startup.py` — batch runner startup
+- `test_improvements.py` — regression tests for past fixes
+- `test_performance.py` — performance regression (`@pytest.mark.perf`)
 
 ---
 
@@ -192,17 +240,25 @@ Test files:
 ```
 StockPrediction/
 ├── config.yaml                          # All configuration (stocks, email, paths)
-├── requirements.txt                     # Python dependencies
+├── pyproject.toml                       # Project metadata + ruff & pytest config
+├── requirements.txt                     # Runtime dependencies
+├── requirements-dev.txt                 # Dev/CI tooling (pytest, ruff)
+├── conftest.py                          # Pytest path bootstrap
+├── app.py                               # Root launcher
 ├── README.md
+├── .github/workflows/ci.yml             # Lint + test CI pipeline
 └── stockdata/
     ├── dashboard.py                     # Streamlit dashboard (main entry point)
     ├── main.py                          # Batch PDF report runner
+    ├── data_source.py                   # Central price-history layer (yfinance + API fallback + cache)
     ├── config.py                        # Config loader
     ├── logging_config.py                # Logging setup
     ├── quiver_scraper.py                # QuiverQuant congressional trades scraper
     ├── prediction/
+    │   ├── MasterPredictor.py           # XGBoost ML predictor + fundamentals
     │   ├── BestBuyAnalyzer.py           # Seasonal + 6-signal buy score
     │   ├── Backtester.py                # ARIMA/Prophet backtest with metrics
+    │   ├── AutoForecast.py              # Auto-selects best forecast model
     │   ├── NewsSentiment.py             # VADER news sentiment from Yahoo Finance
     │   ├── StockPredictorARIMA.py       # 30-day ARIMA forecast
     │   ├── StockPredictorProphetSentiment.py  # Prophet + sentiment overlay
@@ -211,14 +267,10 @@ StockPrediction/
     │   ├── FinancialSummary.py          # Financial metrics from Excel data
     │   ├── TableGenerate.py             # Stock data table builder
     │   ├── overpricedornot.py           # P/E valuation check
-    │   ├── sector_pe_ration.py          # Sector P/E ratio scraper
+    │   ├── sector_pe_ratio.py           # Sector P/E ratio scraper
     │   ├── stock_name.py                # Company name fetcher
     │   └── stock_pe_ratio.py            # Stock P/E and EPS scraper
-    ├── tests/
-    │   ├── test_arima_predictor.py
-    │   ├── test_config.py
-    │   ├── test_overpricedornot.py
-    │   └── test_pe_ratio.py
+    ├── tests/                           # pytest suite (9 modules)
     ├── pdf_gen/                         # Generated PDF reports (git-ignored)
     └── logs/                            # Log files (git-ignored)
 ```

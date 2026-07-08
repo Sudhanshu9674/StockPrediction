@@ -1,6 +1,5 @@
 """Candlestick behavior analysis helpers for short-term chart interpretation."""
 
-import numpy as np
 import pandas as pd
 
 

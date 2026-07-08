@@ -1,18 +1,14 @@
+import os
 from datetime import datetime, timedelta
-from prophet import Prophet
-import yfinance as yf
-import pandas as pd
-from tabulate import tabulate
-from reportlab.lib.pagesizes import letter, landscape
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Image, Spacer
-from reportlab.lib import colors
 
-import matplotlib.pyplot as plt
-import seaborn as sns
-import numpy as np
+import pandas as pd
 import plotly.express as px
 import plotly.io as pio
-import os
+import yfinance as yf
+from prophet import Prophet
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import landscape, letter
+from reportlab.platypus import Image, SimpleDocTemplate, Spacer, Table, TableStyle
 
 # from stockdata.stock_ratio.TableGenerate import TableGenerate
 
@@ -115,7 +111,7 @@ class StockPredictorThirteenDays:
 
         # Add percentage change column
         percentage_changes = []
-        for index, row in final_df.iterrows():
+        for _index, row in final_df.iterrows():
             current_price = row['Current Price']
             last_forecasted_price = row[days[-1]]  # Last days forecasted price
             if pd.notna(current_price) and pd.notna(last_forecasted_price):
@@ -189,7 +185,7 @@ class StockPredictorThirteenDays:
 
             fig.update_layout(
                 title={'text': f'- {ticker} - {company_name} -', 'x': 0.5, 'xanchor': 'center'},
-                title_font=dict(size=28, color='black', family='Helvetica-Bold'),
+                title_font={"size": 28, "color": 'black', "family": 'Helvetica-Bold'},
                 bargap=0.2  # Adjust bargap to make columns thinner
             )
 
@@ -197,11 +193,11 @@ class StockPredictorThirteenDays:
             fig.update_traces(
                 texttemplate='%{y:.2f}',
                 textposition='outside',
-                textfont=dict(
-                    size=20,
-                    color='darkred',
-                    family='Helvetica-Bold'
-                )
+                textfont={
+                    "size": 20,
+                    "color": 'darkred',
+                    "family": 'Helvetica-Bold'
+                }
             )
 
             # Save chart as image

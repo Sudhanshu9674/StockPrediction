@@ -3,6 +3,7 @@ Central configuration loader.
 Reads config.yaml from the project root and exposes typed constants.
 """
 from pathlib import Path
+
 import yaml
 
 _HERE = Path(__file__).resolve().parent      # stockdata/
@@ -20,7 +21,7 @@ def load_config() -> dict:
     config_path = PROJECT_ROOT / "config.yaml"
     if not config_path.exists():
         raise FileNotFoundError(f"config.yaml not found at {config_path}")
-    with open(config_path, "r") as f:
+    with open(config_path) as f:
         cfg = yaml.safe_load(f)
     if not isinstance(cfg, dict):
         raise ValueError("config.yaml must be a YAML mapping at the top level.")

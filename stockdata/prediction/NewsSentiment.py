@@ -1,13 +1,17 @@
 """
 News sentiment analysis for stock tickers.
 
-- Fetches recent headlines via yfinance (free, no API key needed)
-- Scores each headline with VADER (finance-tuned lexicon)
+- Fetches recent headlines from Finnhub (primary, free tier) when a
+  ``FINNHUB_API_KEY`` is configured, otherwise falls back to yfinance
+  (keyless). Finnhub gives a structured ``headline`` + ``summary`` per
+  article, which produces a richer sentiment signal than headlines alone.
+- Scores each item with VADER (finance-tuned lexicon)
 - Aggregates into a daily sentiment Series that can be used as a
   feature in forecasting models (Prophet regressor, ARIMA residual adjustment)
 """
+import os
 import sys
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -17,6 +21,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from logging_config import get_logger
 
 logger = get_logger(__name__)
+
+_FINNHUB_NEWS_URL = "https://finnhub.io/api/v1/company-news"
+_FINNHUB_NEWS_LOOKBACK_DAYS = 14
+
+
+def _finnhub_key() -> str | None:
+    """Return the configured Finnhub API key, or None if unset."""
+    return os.environ.get("FINNHUB_API_KEY")
 
 _FINANCE_PHRASE_WEIGHTS = {
     "all-time high": 0.18,
@@ -49,15 +61,15 @@ def _finance_phrase_adjustment(text: str) -> float:
 
 def _get_vader():
     try:
-        from nltk.sentiment.vader import SentimentIntensityAnalyzer
         import nltk
+        from nltk.sentiment.vader import SentimentIntensityAnalyzer
         try:
             return SentimentIntensityAnalyzer()
         except LookupError:
             nltk.download("vader_lexicon", quiet=True)
             return SentimentIntensityAnalyzer()
-    except ImportError:
-        raise ImportError("Run: pip install nltk  then  python -m nltk.downloader vader_lexicon")
+    except ImportError as err:
+        raise ImportError("Run: pip install nltk  then  python -m nltk.downloader vader_lexicon") from err
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +103,18 @@ class NewsSentimentAnalyzer:
 
     def fetch_news(self, ticker: str) -> list[dict]:
         """
-        Return list of news dicts from yfinance.
-        Each dict has at minimum: 'title', 'providerPublishTime' (unix ts).
+        Return a list of raw news dicts for *ticker*.
+
+        Uses Finnhub's ``/company-news`` when ``FINNHUB_API_KEY`` is set and it
+        returns articles; otherwise falls back to yfinance (keyless). The two
+        sources have different shapes — :meth:`_parse_item` understands both.
         """
+        if _finnhub_key():
+            finnhub_news = self._fetch_finnhub_news(ticker)
+            if finnhub_news:
+                return finnhub_news
+            logger.info(f"Finnhub returned no news for {ticker}; falling back to yfinance.")
+
         try:
             news = yf.Ticker(ticker).news
             if not news:
@@ -102,6 +123,40 @@ class NewsSentimentAnalyzer:
         except Exception as e:
             logger.error(f"News fetch error for {ticker}: {e}")
             return []
+
+    def _fetch_finnhub_news(self, ticker: str) -> list[dict]:
+        """
+        Fetch the last ``_FINNHUB_NEWS_LOOKBACK_DAYS`` days of company news from
+        Finnhub. Returns the raw Finnhub list (each item has ``headline``,
+        ``summary``, ``datetime`` unix ts, ``url``), or ``[]`` on any failure so
+        the caller can fall back to yfinance.
+        """
+        key = _finnhub_key()
+        if not key:
+            return []
+        try:
+            from curl_cffi import requests as http
+        except ImportError:  # pragma: no cover - curl_cffi is a project dep
+            import requests as http
+
+        today = datetime.now(UTC).date()
+        frm = today - timedelta(days=_FINNHUB_NEWS_LOOKBACK_DAYS)
+        params = {
+            "symbol": ticker,
+            "from": frm.isoformat(),
+            "to": today.isoformat(),
+            "token": key,
+        }
+        try:
+            data = http.get(_FINNHUB_NEWS_URL, params=params, timeout=20).json()
+        except Exception as e:
+            logger.warning(f"Finnhub news fetch failed for {ticker}: {e}")
+            return []
+        if not isinstance(data, list):
+            # Errors come back as a dict, e.g. {"error": "..."}.
+            logger.warning(f"Finnhub news returned unexpected payload for {ticker}: {data}")
+            return []
+        return data
 
     # ------------------------------------------------------------------
     # Score a single headline
@@ -120,6 +175,52 @@ class NewsSentimentAnalyzer:
     # Build daily sentiment Series for one ticker
     # ------------------------------------------------------------------
 
+    def _parse_item(self, item: dict) -> tuple[str, str, object, str]:
+        """
+        Normalise a single raw news dict to ``(title, score_text, date, url)``.
+
+        Handles both the Finnhub ``/company-news`` flat shape (``headline`` /
+        ``summary`` / ``datetime``) and the yfinance shape (nested ``content``
+        dict or top-level ``title`` / ``providerPublishTime``). For Finnhub the
+        headline and summary are concatenated so VADER scores both.
+        """
+        # --- Finnhub /company-news (flat shape) ---
+        if "headline" in item:
+            title = item.get("headline", "") or ""
+            summary = item.get("summary", "") or ""
+            score_text = f"{title}. {summary}".strip() if summary else title
+            ts = item.get("datetime")
+            date = None
+            if ts:
+                try:
+                    date = datetime.fromtimestamp(int(ts), tz=UTC).date()
+                except Exception:
+                    date = None
+            return title, score_text, date, item.get("url", "") or ""
+
+        # --- yfinance (yfinance >=0.2.5x uses a nested 'content' dict) ---
+        content = item.get("content") or item
+        title = content.get("title", "") or item.get("title", "")
+
+        pub_date = content.get("pubDate") or content.get("displayTime")
+        ts = item.get("providerPublishTime")
+        if pub_date:
+            try:
+                date = pd.to_datetime(pub_date, utc=True).date()
+            except Exception:
+                date = None
+        elif ts:
+            try:
+                date = datetime.utcfromtimestamp(int(ts)).date()
+            except Exception:
+                date = None
+        else:
+            date = None
+
+        canonical = content.get("canonicalUrl") or {}
+        url = canonical.get("url", "") or item.get("link", "")
+        return title, title, date, url
+
     def get_sentiment_df(self, ticker: str) -> pd.DataFrame:
         """
         Returns a DataFrame with columns:
@@ -129,31 +230,8 @@ class NewsSentimentAnalyzer:
         news = self.fetch_news(ticker)
         rows = []
         for item in news:
-            # yfinance >=0.2.5x uses nested 'content' dict
-            content = item.get("content") or item
-            title = content.get("title", "") or item.get("title", "")
-
-            # Date: try pubDate string first, then unix timestamp
-            pub_date = content.get("pubDate") or content.get("displayTime")
-            ts = item.get("providerPublishTime")
-            if pub_date:
-                try:
-                    date = pd.to_datetime(pub_date, utc=True).date()
-                except Exception:
-                    date = None
-            elif ts:
-                try:
-                    date = datetime.utcfromtimestamp(int(ts)).date()
-                except Exception:
-                    date = None
-            else:
-                date = None
-
-            # URL
-            canonical = content.get("canonicalUrl") or {}
-            url = canonical.get("url", "") or item.get("link", "")
-
-            score = self.score_headline(title) if title else 0.0
+            title, score_text, date, url = self._parse_item(item)
+            score = self.score_headline(score_text) if score_text else 0.0
             rows.append({
                 "date": date,
                 "title": title,
@@ -274,7 +352,7 @@ class NewsSentimentAnalyzer:
         if df.empty:
             return "No recent news data."
 
-        avg = df["sentiment"].mean()
+        df["sentiment"].mean()
         recent = df.head(3)["sentiment"].mean()  # last 3 articles weighted more
 
         if recent >= 0.15:

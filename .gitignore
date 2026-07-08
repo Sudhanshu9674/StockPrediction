@@ -143,3 +143,11 @@ cython_debug/
 
 # User-specific files
 *.rs.bk
+
+# Project-generated artifacts
+stockdata/.cache/
+_benchmark_output.txt
+streamlit_http_check.txt
+streamlit_smoke.log
+stockdata/logs/
+stockdata/pdf_gen/*.pdf

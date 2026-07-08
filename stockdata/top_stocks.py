@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 import yfinance as yf
-
 from config import STOCK_SYMBOLS
 
 SP500_STOCKANALYSIS_URL = "https://stockanalysis.com/list/sp-500-stocks/"
@@ -362,7 +361,7 @@ def compute_top_stock_row(ticker: str) -> dict:
     revenue_series = _statement_series(financials, REVENUE_ROWS)
     net_income_series = _statement_series(financials, NET_INCOME_ROWS)
     eps_series = _statement_series(financials, EPS_ROWS)
-    ebit_series = _statement_series(financials, EBIT_ROWS)
+    _statement_series(financials, EBIT_ROWS)
     fcf_series = _statement_series(cashflow, FCF_ROWS)
     quarterly_revenue_series = _statement_series(quarterly_financials, REVENUE_ROWS, periods=8)
 
@@ -628,8 +627,8 @@ def screen_top_stocks(
         ascending=[False, False, False, False],
         na_position="last",
     ).reset_index(drop=True)
-    quant_pass = all_rows[all_rows["Passed Quant Screen"] == True].copy()
-    predictability_pass = quant_pass[quant_pass["Passed Predictability Test"] == True].copy()
+    quant_pass = all_rows[all_rows["Passed Quant Screen"]].copy()
+    predictability_pass = quant_pass[quant_pass["Passed Predictability Test"]].copy()
     moat_pool = predictability_pass.head(pre_moat_n).copy()
     moat_pool = moat_pool.sort_values(
         by=["Final Score", "Moat Score", "PEG Score"],

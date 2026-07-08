@@ -4,7 +4,6 @@ Call setup_logging() once at application startup (in main.py).
 """
 import logging
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 
 from config import LOG_CFG, LOG_FILE
 

@@ -11,21 +11,19 @@ Combines:
   7. Two-stage prediction: Direction × Magnitude = Final Forecast
 """
 
-import time
-import random
-import warnings
 import logging
+import random
+import time
+import warnings
 from collections import OrderedDict
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from typing import Optional
-from xgboost import XGBClassifier
-from sklearn.preprocessing import StandardScaler
-from sklearn.isotonic import IsotonicRegression
-
 from prediction._shared import apply_momentum_overlay  # noqa: F401  (re-exported for callers)
+from sklearn.isotonic import IsotonicRegression
+from sklearn.preprocessing import StandardScaler
+from xgboost import XGBClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -1212,7 +1210,7 @@ def train_direction_model(
 
     # Feature importance
     imp = final_model.feature_importances_
-    feat_imp = sorted(zip(X_model.columns, imp), key=lambda x: -x[1])[:20]
+    feat_imp = sorted(zip(X_model.columns, imp, strict=False), key=lambda x: -x[1])[:20]
 
     return (final_model, final_scaler, direction_threshold, calibrator), avg_acc, feat_imp, list(X_model.columns)
 
@@ -1238,7 +1236,7 @@ class MasterStockPredictor:
         self.lookback_years = lookback_years
         self._model_cache = {}  # ticker → (model, scaler, accuracy, feat_imp)
 
-    def _get_arima_forecast(self, close: pd.Series) -> Optional[tuple]:
+    def _get_arima_forecast(self, close: pd.Series) -> tuple | None:
         """ARIMA(5,1,2) on log-prices with trend."""
         try:
             from statsmodels.tsa.arima.model import ARIMA
@@ -1256,7 +1254,7 @@ class MasterStockPredictor:
             logger.debug(f"ARIMA failed: {e}")
             return None
 
-    def _get_prophet_forecast(self, close: pd.Series) -> Optional[tuple]:
+    def _get_prophet_forecast(self, close: pd.Series) -> tuple | None:
         """Prophet forecast."""
         try:
             from prediction.prophet_utils import run_prophet_forecast

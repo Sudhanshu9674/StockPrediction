@@ -1,0 +1,45 @@
+[project]
+name = "stockprediction"
+version = "0.1.0"
+description = "Streamlit stock analysis & forecasting dashboard (ARIMA, Prophet, XGBoost Master Predictor)."
+requires-python = ">=3.11,<3.13"
+readme = "README.md"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+testpaths = ["stockdata/tests"]
+# Put the package root on sys.path so tests import modules without manual
+# sys.path manipulation.
+pythonpath = ["stockdata"]
+markers = [
+    "perf: performance regression tests (run with -m perf, skip with -m 'not perf')",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::PendingDeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["extra_data", "**/pdf_gen", "**/scraper"]
+
+[tool.ruff.lint]
+# Sensible default rule set: pyflakes (F), pycodestyle errors (E),
+# warnings (W), isort (I), pyupgrade (UP), flake8-bugbear (B),
+# flake8-comprehensions (C4).
+select = ["E", "F", "W", "I", "UP", "B", "C4"]
+ignore = [
+    "E501",  # line length handled by formatter, not enforced strictly
+    "B008",  # function calls in argument defaults (common in this codebase)
+    "E701",  # multiple statements on one line (compact guard clauses)
+    "E402",  # imports after sys.path bootstrap — required by flat module layout
+]
+
+[tool.ruff.lint.per-file-ignores]
+"stockdata/tests/*" = ["E402", "F401"]  # path-setup before imports; fixture imports
+# OHLCV columns are conventionally single letters (c, h, l, o, v) in quant code.
+"stockdata/prediction/MasterPredictor.py" = ["E741"]

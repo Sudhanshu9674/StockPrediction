@@ -1,9 +1,10 @@
 import re
+import sys
+from pathlib import Path
+
 import pandas as pd
 import PyPDF2
 from tabulate import tabulate
-import sys
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config import PDF_OUTPUT

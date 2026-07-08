@@ -2,19 +2,18 @@
 ARIMA-based stock price predictor for short-term (30 business-day) forecasting.
 Complements the Prophet-based 12-month predictor with a classical time-series approach.
 """
-import time
 import random
-import warnings
 import sys
-from pathlib import Path
+import time
+import warnings
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
-import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
+import yfinance as yf
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import landscape, letter
 from reportlab.platypus import Image, SimpleDocTemplate, Spacer, Table, TableStyle
@@ -23,7 +22,7 @@ from statsmodels.tsa.arima.model import ARIMA
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config import PDF_OUTPUT
 from logging_config import get_logger
-from prediction._shared import apply_momentum_overlay, auto_arima_order, compute_momentum
+from prediction._shared import apply_momentum_overlay, compute_momentum
 
 
 class StockPredictorARIMA:
@@ -196,12 +195,12 @@ class StockPredictorARIMA:
                 fig = go.Figure()
                 fig.add_trace(go.Scatter(
                     x=hist.index, y=hist['Close'],
-                    name='Historical', mode='lines', line=dict(color='steelblue')
+                    name='Historical', mode='lines', line={"color": 'steelblue'}
                 ))
                 fig.add_trace(go.Scatter(
                     x=forecast.index, y=forecast.values,
                     name='ARIMA Forecast', mode='lines+markers',
-                    line=dict(color='firebrick', dash='dash')
+                    line={"color": 'firebrick', "dash": 'dash'}
                 ))
                 fig.update_layout(
                     title=f'{ticker} — 30-Day ARIMA Forecast',

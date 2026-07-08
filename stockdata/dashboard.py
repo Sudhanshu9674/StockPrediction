@@ -2,9 +2,9 @@
 Interactive Stock Analysis Dashboard
 Run: streamlit run stockdata/dashboard.py
 """
+import random
 import sys
 import time
-import random
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -44,9 +44,6 @@ def yf_history_safe(ticker_str: str, **kwargs):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import STOCK_SYMBOLS
 from dashboard_utils import (
-    build_resource_about_markdown,
-    format_loaded_message,
-    format_loading_message,
     merge_resource_urls,
     normalize_congress_pressure,
     validate_selected_symbols,
@@ -1340,15 +1337,15 @@ with tab_targets:
                         dh = pd.to_datetime(r["ds_history"])
                         df_fc = pd.to_datetime(r["ds_forecast"])
                         fig.add_trace(go.Scatter(x=dh, y=r["y_history"], name="Historical",
-                                                  mode="lines", line=dict(color="steelblue")))
+                                                  mode="lines", line={"color": "steelblue"}))
                         fig.add_trace(go.Scatter(
                             x=list(df_fc) + list(df_fc[::-1]),
                             y=list(r["yhat_upper"]) + list(r["yhat_lower"][::-1]),
                             fill="toself", fillcolor="rgba(0,180,100,0.1)",
-                            line=dict(color="rgba(0,0,0,0)"), name="90% CI"
+                            line={"color": "rgba(0,0,0,0)"}, name="90% CI"
                         ))
                         fig.add_trace(go.Scatter(x=df_fc, y=r["yhat"], name="Forecast",
-                                                  mode="lines", line=dict(color="green", width=2)))
+                                                  mode="lines", line={"color": "green", "width": 2}))
                         today = pd.Timestamp.now()
                         fc_s = pd.Series(r["yhat"], index=df_fc)
                         for days, lbl, col in [(30, "+30d", "blue"), (180, "+180d", "purple"), (365, "+1yr", "red")]:
@@ -1356,7 +1353,7 @@ with tab_targets:
                             if not near.empty:
                                 fig.add_trace(go.Scatter(
                                     x=[near.index[0]], y=[near.iloc[0]], mode="markers+text",
-                                    marker=dict(size=12, color=col, symbol="diamond"),
+                                    marker={"size": 12, "color": col, "symbol": "diamond"},
                                     text=[f"{lbl}:${near.iloc[0]:.2f}"],
                                     textposition="top center", name=lbl
                                 ))
@@ -1392,7 +1389,7 @@ with tab_buysignal:
         try:
             sn = get_news_all(tuple(selected))
             if not sn.empty:
-                sent_map = dict(zip(sn["Ticker"], sn["Avg Sentiment"].fillna(0.0)))
+                sent_map = dict(zip(sn["Ticker"], sn["Avg Sentiment"].fillna(0.0), strict=False))
         except Exception:
             pass
         cong_map = {}
@@ -1458,7 +1455,7 @@ with tab_buysignal:
             )
 
             st.subheader("Signal Breakdown by Stock")
-            for t, (sig, az) in allsig.items():
+            for t, (sig, _az) in allsig.items():
                 sp = int(sig["composite_score"] * 100)
                 bc = "#2ecc71" if sp >= 70 else "#f39c12" if sp >= 45 else "#e74c3c"
                 with st.expander(f"{t}  |  {sp}/100  |  {sig['recommendation']}  |  ${sig['current_price']:.2f}"):
@@ -1509,14 +1506,14 @@ with tab_buysignal:
                             textposition="outside"
                         ))
                         fg.add_shape(type="line", x0=cmn, x1=cmn, y0=0, y1=1, yref="paper",
-                                     line=dict(dash="dash", color="navy", width=2))
+                                     line={"dash": "dash", "color": "navy", "width": 2})
                         fg.add_annotation(x=cmn, y=1.05, yref="paper", text="Today",
-                                           showarrow=False, font=dict(color="navy", size=11))
+                                           showarrow=False, font={"color": "navy", "size": 11})
                         fg.update_layout(
                             title=f"{t} \u2014 Seasonal Profile",
                             xaxis_title="Month", yaxis_title="% vs Avg",
                             height=280, template="plotly_white",
-                            yaxis=dict(ticksuffix="%")
+                            yaxis={"ticksuffix": "%"}
                         )
                         st.plotly_chart(fg, use_container_width=True)
 
@@ -1599,12 +1596,12 @@ with tab_history:
                             x=list(fc.index) + list(fc.index[::-1]),
                             y=list(hi.values) + list(lo.values[::-1]),
                             fill="toself", fillcolor=band_color,
-                            line=dict(color="rgba(0,0,0,0)"), name="Auto Best CI"
+                            line={"color": "rgba(0,0,0,0)"}, name="Auto Best CI"
                         ))
                     fig.add_trace(go.Scatter(
                         x=fc.index, y=fc.values, name=f"Auto Best ({model_name})",
                         mode="lines+markers",
-                        line=dict(color=forecast_color, dash="dash", width=2)
+                        line={"color": forecast_color, "dash": "dash", "width": 2}
                     ))
                     day30 = float(fc.iloc[-1])
                     day30_pct = (day30 - cur) / cur * 100 if cur else None
@@ -1642,7 +1639,7 @@ with tab_history:
                     borderwidth=1,
                     borderpad=6,
                     bgcolor="rgba(255,255,255,0.94)",
-                    font=dict(color=bias_color, size=12),
+                    font={"color": bias_color, "size": 12},
                     text=(
                         f"<b>Candle Prediction</b><br>{behavior['prediction']}"
                         f"<br>Bias: {behavior['bias'].title()}"
@@ -1652,11 +1649,11 @@ with tab_history:
 
                 fig.update_layout(
                     title=title,
-                    yaxis2=dict(overlaying="y", side="right", showgrid=False),
+                    yaxis2={"overlaying": "y", "side": "right", "showgrid": False},
                     height=380,
                     template="plotly_white",
-                    legend=dict(x=1.01, y=0.72, xanchor="left", yanchor="top"),
-                    margin=dict(r=190),
+                    legend={"x": 1.01, "y": 0.72, "xanchor": "left", "yanchor": "top"},
+                    margin={"r": 190},
                     xaxis_rangeslider_visible=False,
                 )
                 cols2[i % 2].plotly_chart(fig, use_container_width=True)
@@ -1733,15 +1730,15 @@ with tab_prophet:
                     rec = dfp  # show full history from stock creation
                     fig = go.Figure()
                     fig.add_trace(go.Scatter(x=rec["ds"], y=rec["y"], name="Historical",
-                                              mode="lines", line=dict(color="steelblue")))
+                                              mode="lines", line={"color": "steelblue"}))
                     fig.add_trace(go.Scatter(
                         x=list(fcf["ds"]) + list(fcf["ds"][::-1]),
                         y=list(fcf["yhat_upper"]) + list(fcf["yhat_lower"][::-1]),
                         fill="toself", fillcolor="rgba(255,165,0,0.15)",
-                        line=dict(color="rgba(0,0,0,0)"), name="95% CI"
+                        line={"color": "rgba(0,0,0,0)"}, name="95% CI"
                     ))
                     fig.add_trace(go.Scatter(x=fcf["ds"], y=fcf["yhat"], name="Forecast",
-                                              mode="lines", line=dict(color=forecast_color, dash="dot", width=2)))
+                                              mode="lines", line={"color": forecast_color, "dash": "dot", "width": 2}))
                     for yr in range(rec["ds"].min().year, fcf["ds"].max().year + 1):
                         fig.add_vline(
                             x=pd.Timestamp(f"{yr}-01-01").timestamp() * 1000,
@@ -1764,7 +1761,7 @@ with tab_prophet:
                         borderwidth=1,
                         borderpad=6,
                         bgcolor="rgba(255,255,255,0.94)",
-                        font=dict(color=bias_color, size=11),
+                        font={"color": bias_color, "size": 11},
                         text=(
                             f"<b>Chart Behavior</b><br>"
                             f"{behavior['prediction']}<br>"
@@ -1781,8 +1778,8 @@ with tab_prophet:
                                       xaxis_title="Date", yaxis_title="Price ($)",
                                       xaxis_range=[rec["ds"].min(), fcf["ds"].max() + pd.Timedelta(days=10)],
                                       height=620, template="plotly_white",
-                                      legend=dict(x=1.01, y=1.0, xanchor="left", yanchor="top"),
-                                      margin=dict(r=180))
+                                      legend={"x": 1.01, "y": 1.0, "xanchor": "left", "yanchor": "top"},
+                                      margin={"r": 180})
                     st.plotly_chart(fig, use_container_width=True)
 
                     c1, c2, c3, c4 = st.columns(4)
@@ -1827,16 +1824,16 @@ with tab_prophet:
                 df_fc = pd.to_datetime(res["ds_forecast"])
                 fig = go.Figure()
                 fig.add_trace(go.Scatter(x=dh[msk], y=yh[msk], name="Historical",
-                                          mode="lines", line=dict(color="steelblue")))
+                                          mode="lines", line={"color": "steelblue"}))
                 fig.add_trace(go.Scatter(x=df_fc, y=res["yhat_plain"], name="Plain",
-                                          mode="lines+markers", line=dict(color="gray", dash="dot")))
+                                          mode="lines+markers", line={"color": "gray", "dash": "dot"}))
                 fig.add_trace(go.Scatter(x=df_fc, y=res["yhat_sentiment"], name="Sentiment-Adj",
-                                          mode="lines+markers", line=dict(color="darkorange", width=2.5)))
+                                          mode="lines+markers", line={"color": "darkorange", "width": 2.5}))
                 fig.add_trace(go.Scatter(
                     x=list(df_fc) + list(df_fc[::-1]),
                     y=list(res["yhat_upper"]) + list(res["yhat_lower"][::-1]),
                     fill="toself", fillcolor="rgba(255,165,0,0.12)",
-                    line=dict(color="rgba(0,0,0,0)"), name="CI"
+                    line={"color": "rgba(0,0,0,0)"}, name="CI"
                 ))
                 sd = "Bullish" if res["adjustment_pct"] > 0 else "Bearish" if res["adjustment_pct"] < 0 else "Neutral"
                 fig.update_layout(
@@ -1904,17 +1901,17 @@ with tab_arima:
                 with st.expander(f"{t}  |  Current:${cur:.2f}  Day-30:${d30:.2f}  ({pct:+.1f}%)"):
                     fig = go.Figure()
                     fig.add_trace(go.Scatter(x=h.index, y=h["Close"], name="Historical",
-                                              mode="lines", line=dict(color="steelblue")))
+                                              mode="lines", line={"color": "steelblue"}))
                     if lo is not None and hi is not None:
                         fig.add_trace(go.Scatter(
                             x=list(fc.index) + list(fc.index[::-1]),
                             y=list(hi.values) + list(lo.values[::-1]),
                             fill="toself", fillcolor="rgba(220,50,50,0.1)",
-                            line=dict(color="rgba(0,0,0,0)"), name="90% CI"
+                            line={"color": "rgba(0,0,0,0)"}, name="90% CI"
                         ))
                     fig.add_trace(go.Scatter(x=fc.index, y=fc.values, name="ARIMA Forecast",
                                               mode="lines+markers",
-                                              line=dict(color="firebrick", dash="dash", width=2)))
+                                              line={"color": "firebrick", "dash": "dash", "width": 2}))
                     fig.update_layout(title=f"{t} \u2014 ARIMA 30-Day",
                                       xaxis_title="Date", yaxis_title="Price ($)",
                                       height=380, template="plotly_white")
@@ -2011,12 +2008,12 @@ with tab_master:
                                 x=list(fc_dates) + list(fc_dates[::-1]),
                                 y=list(fc_hi) + list(fc_lo[::-1]),
                                 fill="toself", fillcolor="rgba(100,149,237,0.15)",
-                                line=dict(width=0), name="90% CI", showlegend=True
+                                line={"width": 0}, name="90% CI", showlegend=True
                             ))
                         fc_color = "seagreen" if direction == "UP" else "firebrick"
                         fig.add_trace(go.Scatter(
                             x=fc_dates, y=fc_vals, name="Forecast",
-                            mode="lines+markers", line=dict(color=fc_color, width=2.5)
+                            mode="lines+markers", line={"color": fc_color, "width": 2.5}
                         ))
                         fig.update_layout(
                             title=f"{t} — Master Predictor {master_days}-Day Forecast",
@@ -2155,7 +2152,7 @@ with tab_backtest:
                 st.subheader("Model + News Combined Signal")
                 try:
                     sn2 = get_news_all(tuple(selected))
-                    sm2 = {} if sn2.empty else dict(zip(sn2["Ticker"], sn2["Avg Sentiment"].fillna(0)))
+                    sm2 = {} if sn2.empty else dict(zip(sn2["Ticker"], sn2["Avg Sentiment"].fillna(0), strict=False))
                     sigrows = []
                     signal_results = bt_obj.best_results_by_ticker(res) if mk == "both" else res
                     for r2 in signal_results:
@@ -2193,20 +2190,20 @@ with tab_backtest:
                         fig = go.Figure()
                         tr = r2["train"].tail(60)
                         fig.add_trace(go.Scatter(x=tr.index, y=tr.values, name="Train (60d)",
-                                                  mode="lines", line=dict(color="steelblue")))
+                                                  mode="lines", line={"color": "steelblue"}))
                         fig.add_trace(go.Scatter(x=r2["actual"].index, y=r2["actual"].values,
                                                   name="Actual", mode="lines",
-                                                  line=dict(color="green", width=2)))
+                                                  line={"color": "green", "width": 2}))
                         fig.add_trace(go.Scatter(x=r2["forecast"].index, y=r2["forecast"].values,
                                                   name=r2["model"], mode="lines+markers",
-                                                  line=dict(color="firebrick", dash="dash")))
+                                                  line={"color": "firebrick", "dash": "dash"}))
                         if r2["model"] == "Prophet" and "forecast_lower" in r2:
                             lo2, hi2 = r2["forecast_lower"], r2["forecast_upper"]
                             fig.add_trace(go.Scatter(
                                 x=list(hi2.index) + list(lo2.index[::-1]),
                                 y=list(hi2.values) + list(lo2.values[::-1]),
                                 fill="toself", fillcolor="rgba(255,0,0,0.08)",
-                                line=dict(color="rgba(0,0,0,0)"), name="CI"
+                                line={"color": "rgba(0,0,0,0)"}, name="CI"
                             ))
                         fig.add_vline(
                             x=r2["cutoff"].timestamp() * 1000,
@@ -2221,7 +2218,7 @@ with tab_backtest:
                         st.plotly_chart(fig, use_container_width=True)
                         if mx:
                             mc = st.columns(len(mx))
-                            for col, (k, v) in zip(mc, mx.items()):
+                            for col, (k, v) in zip(mc, mx.items(), strict=False):
                                 col.metric(k, v)
 
     except Exception as e:
@@ -2261,7 +2258,7 @@ with tab_news:
             fig_s2.add_hline(y=0.05, line_dash="dash", line_color="green", annotation_text="Bullish")
             fig_s2.add_hline(y=-0.05, line_dash="dash", line_color="red", annotation_text="Bearish")
             fig_s2.update_layout(title="Avg Sentiment by Stock",
-                                  yaxis=dict(range=[-1, 1]), height=320, template="plotly_white")
+                                  yaxis={"range": [-1, 1]}, height=320, template="plotly_white")
             st.plotly_chart(fig_s2, use_container_width=True)
 
         st.subheader("Individual News")
@@ -2533,8 +2530,9 @@ with tab_williams:
             st.info("Enable **Run Williams Analysis** above.")
         else:
             from prediction.WilliamsPredictor import (
-                analyse_stock, deterministic_projection, compound_projection,
-                williams_pct_r, williams_ad,
+                analyse_stock,
+                compound_projection,
+                deterministic_projection,
             )
 
             # ── Analyse all selected stocks ──────────────────────────
@@ -2625,7 +2623,7 @@ with tab_williams:
                 fig_brk.update_layout(
                     barmode="group", height=420, template="plotly_white",
                     yaxis_title="Component Score", xaxis_title="Ticker",
-                    legend=dict(orientation="h", y=1.12)
+                    legend={"orientation": "h", "y": 1.12}
                 )
                 st.plotly_chart(fig_brk, use_container_width=True)
 
@@ -2672,7 +2670,7 @@ with tab_williams:
                         # %R
                         fig_w.add_trace(go.Scatter(
                             x=wr_s.index, y=wr_s.values, mode="lines",
-                            line=dict(color="#3498db", width=1.5), name="Williams %R"
+                            line={"color": "#3498db", "width": 1.5}, name="Williams %R"
                         ), row=1, col=1)
                         fig_w.add_hline(y=-20, line_dash="dash", line_color="red",
                                         annotation_text="Overbought (-20)", row=1, col=1)
@@ -2683,7 +2681,7 @@ with tab_williams:
                         # A/D
                         fig_w.add_trace(go.Scatter(
                             x=ad_s.index, y=ad_s.values, mode="lines",
-                            line=dict(color="#2ecc71", width=1.5), name="A/D Line"
+                            line={"color": "#2ecc71", "width": 1.5}, name="A/D Line"
                         ), row=2, col=1)
                         fig_w.update_layout(height=520, template="plotly_white",
                                             showlegend=False)
@@ -2772,7 +2770,7 @@ with tab_williams:
                 fig_eq.add_trace(go.Scatter(
                     x=df_curve["month"], y=df_curve["equity"],
                     mode="lines+markers", name="Portfolio Value",
-                    line=dict(color="#2ecc71" if sim["target_reached"] else "#e74c3c", width=3),
+                    line={"color": "#2ecc71" if sim["target_reached"] else "#e74c3c", "width": 3},
                     fill="tozeroy", fillcolor="rgba(46,204,113,0.1)" if sim["target_reached"] else "rgba(231,76,60,0.1)",
                 ))
                 fig_eq.add_hline(y=target_val, line_dash="dash", line_color="gold", line_width=2,

@@ -13,9 +13,9 @@ Implements:
 All calculations are pure numpy/pandas — no external ML dependencies.
 """
 
+
 import numpy as np
 import pandas as pd
-from typing import Optional
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -367,7 +367,7 @@ def deterministic_projection(
 # ──────────────────────────────────────────────────────────────────────
 # 9. Full Stock Analysis (main entry point)
 # ──────────────────────────────────────────────────────────────────────
-def analyse_stock(data: pd.DataFrame, ticker: str = "") -> Optional[dict]:
+def analyse_stock(data: pd.DataFrame, ticker: str = "") -> dict | None:
     """
     Run the complete Williams analysis on a single stock's OHLCV DataFrame.
     Returns a dict with all indicators and the composite score, or None on failure.

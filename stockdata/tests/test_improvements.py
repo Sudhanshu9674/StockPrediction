@@ -98,7 +98,7 @@ class TestBacktesterMetrics:
         df = bt.best_model_table(results)
         assert len(df) == 2
         assert set(df["Ticker"]) == {"AAPL", "MSFT"}
-        assert dict(zip(df["Ticker"], df["Selected Model"])) == {"AAPL": "ARIMA", "MSFT": "Prophet"}
+        assert dict(zip(df["Ticker"], df["Selected Model"], strict=False)) == {"AAPL": "ARIMA", "MSFT": "Prophet"}
 
     def test_backtest_best_uses_stronger_model(self):
         from prediction.Backtester import StockBacktester
@@ -771,7 +771,7 @@ class TestMainHelpers:
         runner = self._make_runner()
         with patch("main.StockName.get_stock_name", return_value="Apple Inc.") as mock_fn:
             name1 = runner.get_stock_name_cached("AAPL")
-            name2 = runner.get_stock_name_cached("AAPL")
+            runner.get_stock_name_cached("AAPL")
         assert name1 == "Apple Inc."
         # Should only call once due to cache
         mock_fn.assert_called_once()

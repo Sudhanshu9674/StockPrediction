@@ -1,7 +1,7 @@
 from datetime import datetime
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 from stockdata.stock_ratio.TableGenerate import TableGenerate
 

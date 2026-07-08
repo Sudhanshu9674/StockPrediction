@@ -4,7 +4,6 @@ import warnings
 import numpy as np
 import pandas as pd
 
-
 PROPHET_CANDIDATE_CONFIGS = (
     {
         "name": "baseline",

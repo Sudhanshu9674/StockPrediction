@@ -15,10 +15,8 @@ Two things:
      - Momentum: Is the stock in a short-term dip (buy the dip)?
 """
 import sys
-import warnings
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import yfinance as yf
 

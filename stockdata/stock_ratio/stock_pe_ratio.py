@@ -1,5 +1,5 @@
-import re
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -26,7 +26,7 @@ class PERatioGenerator:
     def load_name_mapping(file_path):
         """Load name mapping from a JSON file."""
         try:
-            with open(file_path, mode='r') as json_file:
+            with open(file_path) as json_file:
                 return json.load(json_file)
         except Exception as e:
             logger.warning(f"Error loading name mapping from {file_path}: {e}")

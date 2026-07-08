@@ -399,8 +399,7 @@ class TestRunnerParallelFanOut:
         )
 
         with deps, yf_patch, save_patch:
-            from main import (PERatioGenerator, SectorDataFetcher,
-                              StockOverpriceVerifier)
+            from main import PERatioGenerator, SectorDataFetcher, StockOverpriceVerifier
             gen = PERatioGenerator(stock_symbols=[], name_mapping_file=runner.mapping_file)
             sec = SectorDataFetcher()
             op = StockOverpriceVerifier()
@@ -450,8 +449,7 @@ class TestRunnerParallelFanOut:
         )
 
         with deps, yf_patch, save_patch:
-            from main import (PERatioGenerator, SectorDataFetcher,
-                              StockOverpriceVerifier)
+            from main import PERatioGenerator, SectorDataFetcher, StockOverpriceVerifier
             gen = PERatioGenerator(stock_symbols=[], name_mapping_file=runner.mapping_file)
             sec = SectorDataFetcher()
             op = StockOverpriceVerifier()
@@ -471,5 +469,5 @@ class TestRunnerParallelFanOut:
         positions = [joined.find(sym) for sym in symbols]
         assert all(p >= 0 for p in positions), f"Missing symbols: {positions}"
         assert positions == sorted(positions), (
-            f"Symbols out of order: {list(zip(symbols, positions))}"
+            f"Symbols out of order: {list(zip(symbols, positions, strict=False))}"
         )

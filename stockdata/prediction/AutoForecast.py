@@ -10,9 +10,8 @@ import yfinance as yf
 from statsmodels.tsa.arima.model import ARIMA
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from prediction.Backtester import StockBacktester
 from prediction._shared import apply_momentum_overlay, compute_momentum
-from prediction.prophet_utils import run_prophet_forecast, _fit_prophet, PROPHET_CANDIDATE_CONFIGS
+from prediction.prophet_utils import PROPHET_CANDIDATE_CONFIGS, _fit_prophet, run_prophet_forecast
 
 # Backwards-compat alias — keep tests / external callers happy.
 _compute_momentum = compute_momentum

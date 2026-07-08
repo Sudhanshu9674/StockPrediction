@@ -3,13 +3,14 @@ Financial summary analysis module.
 Loads income statement and key statistics data to compute margins,
 growth rates, and valuation metrics. Generates a plain-text summary.
 """
-import pandas as pd
-import numpy as np
 import sys
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from config import PROJECT_ROOT, CONFIG
+from config import CONFIG, PROJECT_ROOT
 from logging_config import get_logger
 
 logger = get_logger(__name__)

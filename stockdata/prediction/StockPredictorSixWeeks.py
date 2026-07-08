@@ -1,11 +1,13 @@
-from datetime import datetime, timedelta
-from prophet import Prophet
-import yfinance as yf
+from datetime import datetime
+
 import pandas as pd
-from tabulate import tabulate
-from reportlab.lib.pagesizes import letter, landscape
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+import yfinance as yf
+from prophet import Prophet
 from reportlab.lib import colors
+from reportlab.lib.pagesizes import landscape, letter
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+from tabulate import tabulate
+
 from stockdata.stock_ratio.TableGenerate import TableGenerate
 
 

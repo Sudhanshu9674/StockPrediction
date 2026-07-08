@@ -1,10 +1,11 @@
-import requests
-from bs4 import BeautifulSoup
 import re
 import sys
-from pathlib import Path
-import yfinance as yf
 import time
+from pathlib import Path
+
+import requests
+import yfinance as yf
+from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from logging_config import get_logger

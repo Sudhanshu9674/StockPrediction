@@ -134,7 +134,7 @@ class QuiverScraper:
         username, password = _get_quiver_credentials()
         credentials_error = get_quiver_credentials_error()
         if credentials_error:
-            raise EnvironmentError(credentials_error)
+            raise OSError(credentials_error)
 
         s = requests.Session()
         s.headers.update(_HEADERS)

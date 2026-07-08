@@ -1,16 +1,14 @@
+import sys
 from datetime import datetime, timedelta
-import yfinance as yf
+from pathlib import Path
+
 import pandas as pd
-from tabulate import tabulate
-from reportlab.lib.pagesizes import letter, landscape
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Image, Spacer
-from reportlab.lib import colors
-import matplotlib.pyplot as plt
 import plotly.express as px
 import plotly.io as pio
-import os
-import sys
-from pathlib import Path
+import yfinance as yf
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import landscape, letter
+from reportlab.platypus import Image, SimpleDocTemplate, Spacer, Table, TableStyle
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config import PDF_OUTPUT
@@ -155,11 +153,11 @@ class StockPredictorTwelveMonth:
                          color_discrete_sequence=['darkblue'])
             fig.update_layout(
                 title={'text': f'- {ticker} - {company_name} -', 'x': 0.5, 'xanchor': 'center'},
-                title_font=dict(size=28, color='black', family='Helvetica-Bold'),
+                title_font={"size": 28, "color": 'black', "family": 'Helvetica-Bold'},
                 bargap=0.2
             )
             fig.update_traces(texttemplate='%{y:.2f}', textposition='outside',
-                              textfont=dict(size=20, color='darkred', family='Helvetica-Bold'))
+                              textfont={"size": 20, "color": 'darkred', "family": 'Helvetica-Bold'})
 
             chart_path = f"chart_{ticker}.png"
             pio.write_image(fig, chart_path)

@@ -1,20 +1,29 @@
+# Runtime dependencies for StockPrediction.
+# Version floors reflect the versions the test suite is verified against
+# (Python 3.11). See requirements-dev.txt for tooling.
+
 # Core data & finance
-yfinance>=0.2.0
-pandas>=2.0.0
-numpy>=1.24.0
+yfinance>=0.2.61
+pandas>=2.1.0
+numpy>=1.26.0
 
 # Forecasting
-prophet>=1.1.4
+prophet>=1.1.6
 statsmodels>=0.14.0
 
-# Web scraping
+# Machine learning (Master Predictor)
+xgboost>=2.0.0
+scikit-learn>=1.3.0
+
+# Web scraping & data access
 requests>=2.31.0
+curl_cffi>=0.7.0       # browser-impersonating session — avoids Yahoo 429s
 beautifulsoup4>=4.12.0
 lxml>=4.9.0
 tenacity>=8.2.0
 
 # Visualization
-plotly>=5.18.0
+plotly>=5.17.0
 matplotlib>=3.7.0
 seaborn>=0.12.0
 kaleido>=0.2.1
@@ -35,6 +44,3 @@ openpyxl>=3.1.0
 
 # Dashboard
 streamlit>=1.30.0
-
-# Testing
-pytest>=7.4.0

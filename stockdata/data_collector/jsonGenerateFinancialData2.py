@@ -1,12 +1,13 @@
+import json
+from typing import Any
+
 import requests
 from bs4 import BeautifulSoup
-import json
-from typing import Optional, Dict, Any
 
 # Constants
 BASE_URL = "https://stockanalysis.com/stocks/{ticker}/statistics/"
 
-def fetch_financial_data(ticker: str) -> Dict[str, Any]:
+def fetch_financial_data(ticker: str) -> dict[str, Any]:
     """
     Fetches financial data for the given stock ticker.
 
@@ -52,7 +53,7 @@ def fetch_financial_data(ticker: str) -> Dict[str, Any]:
     except Exception as e:
         return {"error": f"An error occurred: {str(e)}"}
 
-def fetch_value(soup: BeautifulSoup, selector: str) -> Optional[float]:
+def fetch_value(soup: BeautifulSoup, selector: str) -> float | None:
     """
     Fetches a numeric value from the HTML using the given selector.
 
@@ -66,7 +67,7 @@ def fetch_value(soup: BeautifulSoup, selector: str) -> Optional[float]:
         return parse_value_to_numeric(value_str)
     return None
 
-def parse_value_to_numeric(value_str: str) -> Optional[float]:
+def parse_value_to_numeric(value_str: str) -> float | None:
     """
     Converts a value string into a numeric value.
 
