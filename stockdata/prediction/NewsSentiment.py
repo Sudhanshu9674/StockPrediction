@@ -59,6 +59,30 @@ def _finance_phrase_adjustment(text: str) -> float:
 # VADER setup (lazy import so dashboard doesn't break if nltk missing)
 # ---------------------------------------------------------------------------
 
+def _download_vader_lexicon(nltk) -> None:
+    """Download the VADER lexicon, working around the macOS SSL-cert issue.
+
+    python.org builds on macOS often ship without CA certificates, so a plain
+    ``nltk.download`` fails with ``CERTIFICATE_VERIFY_FAILED`` — which is why the
+    news tab silently showed "No news found". Retry using certifi's CA bundle.
+    """
+    if nltk.download("vader_lexicon", quiet=True):
+        return
+    try:
+        import ssl
+
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        _orig = ssl._create_default_https_context
+        ssl._create_default_https_context = lambda *a, **k: ctx
+        try:
+            nltk.download("vader_lexicon", quiet=True)
+        finally:
+            ssl._create_default_https_context = _orig
+    except Exception as exc:  # pragma: no cover - best-effort network fallback
+        logger.warning(f"VADER lexicon download failed: {exc}")
+
+
 def _get_vader():
     try:
         import nltk
@@ -66,7 +90,7 @@ def _get_vader():
         try:
             return SentimentIntensityAnalyzer()
         except LookupError:
-            nltk.download("vader_lexicon", quiet=True)
+            _download_vader_lexicon(nltk)
             return SentimentIntensityAnalyzer()
     except ImportError as err:
         raise ImportError("Run: pip install nltk  then  python -m nltk.downloader vader_lexicon") from err

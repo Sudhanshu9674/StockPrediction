@@ -309,6 +309,18 @@ All expensive operations are cached:
 
 On the **second load** (after cache warms up), the dashboard loads near-instantly.
 
+### Fast-by-default loading
+
+To keep the initial page load fast (and avoid Yahoo `429 Too Many Requests`
+errors), the dashboard starts with only a **6-stock basket** selected and the
+**cheap tabs on** (Summary, Price History). Heavier work is **opt-in** — tick the
+relevant checkbox to run it:
+
+- Sidebar: Prophet 12-Month, Sentiment-Enhanced Prophet, ARIMA, Master Predictor, Backtest
+- In-tab **Run …** toggles: Price Targets, Buy Signals, News & Sentiment, Williams, Elite Stocks, Top 50 Gainers, S&P 500 Membership Changes
+
+Add more tickers or enable models as needed; results are cached per the table above.
+
 ---
 
 ## Prediction Models
@@ -357,10 +369,18 @@ On the **second load** (after cache warms up), the dashboard loads near-instantl
 pip install pystan==2.19.1.1 cmdstanpy prophet
 ```
 
-**NLTK vader_lexicon missing**
+**NLTK vader_lexicon missing** (News tab shows "No news found")
 ```bash
 python -c "import nltk; nltk.download('vader_lexicon')"
 ```
+If that fails on macOS with `CERTIFICATE_VERIFY_FAILED` (python.org builds ship
+without CA certs), use certifi's bundle:
+```bash
+SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')" \
+  python -c "import nltk; nltk.download('vader_lexicon')"
+```
+The app now retries with certifi automatically, so this is only needed for a
+manual pre-download.
 
 **kaleido error (PDF chart export)**
 ```bash
