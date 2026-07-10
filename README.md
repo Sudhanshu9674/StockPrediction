@@ -283,7 +283,8 @@ StockPrediction/
 
 | Control | Description |
 |---|---|
-| **Select stocks** | Choose up to 10 stocks (defaults to first 6) |
+| **Category** | Filter the stock list by the `# Header` groups in `config.yaml` (Technology, Healthcare, Beena Stocks, …). Changing it re-selects every ticker in the chosen category. Defaults to **Beena Stocks**. |
+| **Select stocks** | Choose which tickers (from the selected categories) to analyze. Defaults to all stocks in the chosen category. |
 | **History period** | 3mo / 6mo / 1y / 2y / 3y / 5y |
 | **Prophet 12-Month** | Enable to run 12-month forecast (slow, cached 1hr) |
 | **Sentiment-Enhanced Prophet** | Enable to run Prophet + news overlay (slow) |

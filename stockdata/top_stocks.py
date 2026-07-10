@@ -164,6 +164,24 @@ def _normalize_weight_map(raw_weights: dict[str, float], default_weights: dict[s
     return {key: value / total for key, value in cleaned.items()}
 
 
+def _screen_session():
+    """The project's shared curl_cffi Chrome session — the Yahoo 429 fix — reused
+    across the screen's hundreds of fundamentals scrapes so higher concurrency
+    isn't throttled.
+
+    One shared session (not one-per-thread) is deliberate: Yahoo hands out a
+    single auth "crumb" per session, so sharing avoids the "Invalid Crumb" 401s
+    that appear when many fresh sessions each race to bootstrap their own. This
+    matches how ``data_source`` already shares the session across threads.
+    Returns ``None`` if curl_cffi is unavailable (yfinance uses its default).
+    """
+    try:
+        from data_source import _get_yf_session
+        return _get_yf_session()
+    except Exception:
+        return None
+
+
 def _safe_ticker_attr(ticker: yf.Ticker, attr_name: str, default):
     try:
         value = getattr(ticker, attr_name)
@@ -347,8 +365,10 @@ def _peg_score(peg_ratio: float) -> float:
     return float(np.clip(1.0 - ((peg_ratio - MAX_PEG_RATIO) / 1.4), 0.0, 1.0))
 
 
-def compute_top_stock_row(ticker: str) -> dict:
-    tk = yf.Ticker(ticker)
+def compute_top_stock_row(ticker: str, session=None) -> dict:
+    if session is None:
+        session = _screen_session()  # per-thread Chrome session (429 fix)
+    tk = yf.Ticker(ticker, session=session) if session is not None else yf.Ticker(ticker)
     info = _safe_ticker_attr(tk, "info", {}) or {}
     financials = _safe_ticker_attr(tk, "financials", pd.DataFrame())
     quarterly_financials = _safe_ticker_attr(tk, "quarterly_financials", pd.DataFrame())
@@ -503,7 +523,7 @@ def screen_top_stocks(
     universe: list[str],
     top_n: int = 10,
     pre_moat_n: int = 20,
-    workers: int = 8,
+    workers: int = 12,
     shortlist_predictability_weight: float = DEFAULT_SHORTLIST_PREDICTABILITY_WEIGHT,
     shortlist_efficiency_weight: float = DEFAULT_SHORTLIST_EFFICIENCY_WEIGHT,
     moat_sector_weight: float = DEFAULT_MOAT_SECTOR_WEIGHT,
@@ -527,8 +547,23 @@ def screen_top_stocks(
 
     rows = []
     max_workers = max(1, min(workers, len(symbols)))
+
+    # Warm the shared session's Yahoo auth "crumb" once up front, so the worker
+    # pool doesn't fire N concurrent requests that each try to bootstrap it (the
+    # "Invalid Crumb" 401 race).
+    _session = _screen_session()
+    if _session is not None:
+        try:
+            _ = yf.Ticker(symbols[0], session=_session).fast_info
+        except Exception:
+            pass
+
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(compute_top_stock_row, symbol): symbol for symbol in symbols}
+        # Workers reuse the single warmed session via _screen_session().
+        futures = {
+            executor.submit(compute_top_stock_row, symbol): symbol
+            for symbol in symbols
+        }
         for future in as_completed(futures):
             symbol = futures[future]
             try:

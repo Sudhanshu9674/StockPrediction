@@ -45,3 +45,50 @@ class TestConfig:
     def test_config_yaml_present(self):
         from config import PROJECT_ROOT
         assert (PROJECT_ROOT / "config.yaml").exists()
+
+
+class TestStockCategories:
+    def test_categories_parsed_and_ordered_dict(self):
+        from config import STOCK_CATEGORIES
+        assert isinstance(STOCK_CATEGORIES, dict)
+        assert len(STOCK_CATEGORIES) > 0
+        # Every value is a non-empty list of ticker strings.
+        for name, tickers in STOCK_CATEGORIES.items():
+            assert isinstance(name, str) and name
+            assert isinstance(tickers, list) and tickers
+            assert all(isinstance(t, str) and t for t in tickers)
+
+    def test_categories_cover_all_symbols_without_dupes(self):
+        from config import STOCK_CATEGORIES, STOCK_SYMBOLS
+        flat = [t for tickers in STOCK_CATEGORIES.values() for t in tickers]
+        # No ticker is double-counted, and the union equals the flat symbol list.
+        assert len(flat) == len(set(flat)), "a ticker appears in two categories"
+        assert set(flat) == set(STOCK_SYMBOLS)
+
+    def test_known_category_headers_present(self):
+        from config import STOCK_CATEGORIES
+        assert "Technology" in STOCK_CATEGORIES
+        assert "AAPL" in STOCK_CATEGORIES["Technology"]
+
+    def test_parser_groups_headers_and_ignores_top_level_keys(self, tmp_path):
+        """Directly exercise the textual parser on a synthetic config."""
+        import config
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(
+            "stocks:\n"
+            "  symbols:\n"
+            "    # Tech\n"
+            "    - AAPL\n"
+            "    - MSFT\n"
+            "    # Energy\n"
+            "    - XOM\n"
+            "paths:\n"
+            "  pdf_output: x\n"
+        )
+        orig = config.PROJECT_ROOT
+        try:
+            config.PROJECT_ROOT = tmp_path
+            cats = config.load_stock_categories()
+        finally:
+            config.PROJECT_ROOT = orig
+        assert cats == {"Tech": ["AAPL", "MSFT"], "Energy": ["XOM"]}

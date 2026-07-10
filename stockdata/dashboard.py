@@ -8,6 +8,7 @@ import sys
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -19,17 +20,78 @@ import streamlit as st
 import yfinance as yf
 
 # ── yfinance rate-limit helpers ──────────────────────────────────────────────
-_YF_MIN_INTERVAL = 0.35          # seconds between yfinance calls (per thread)
 _YF_MAX_RETRIES = 3
 _YF_BACKOFF_BASE = 2.0           # exponential backoff multiplier
 
 
+def _yf_session():
+    """Shared curl_cffi Chrome session (the Yahoo 429 fix). Using it on the
+    Summary/history fetches means they're far more reliable and don't need the
+    slow defensive sleeps — the main reason the first load felt sluggish."""
+    try:
+        from data_source import _get_yf_session
+        return _get_yf_session()
+    except Exception:
+        return None
+
+
+def _yf_ticker(ticker_str: str):
+    sess = _yf_session()
+    return yf.Ticker(ticker_str, session=sess) if sess is not None else yf.Ticker(ticker_str)
+
+
+@st.cache_resource(show_spinner=False)
+def _warm_yf_crumb() -> bool:
+    """Prime the shared session's Yahoo crumb/cookie exactly once per app run so
+    concurrent fetches don't each try to bootstrap it (the 401 "Invalid Crumb"
+    race). Cached as a resource → runs a single time, then is a no-op."""
+    try:
+        _yf_ticker("AAPL").fast_info
+    except Exception:
+        pass
+    return True
+
+
+@contextmanager
+def tab_timer(label: str):
+    """Show a live 'Loading…' badge while a tab's data loads, then replace it with
+    the elapsed time ('✅ … loaded in X.XXs'). Wrap a tab's load body with this so
+    you can see exactly how long each tab takes after ticking its Run checkbox."""
+    t0 = time.perf_counter()
+    badge = st.empty()
+    badge.markdown(
+        f"<div class='sp-timer sp-timer-load'>⏳ Loading {label}…</div>",
+        unsafe_allow_html=True,
+    )
+    ok = True
+    try:
+        yield
+    except Exception:
+        ok = False
+        raise
+    finally:
+        dt = time.perf_counter() - t0
+        if ok:
+            badge.markdown(
+                f"<div class='sp-timer sp-timer-done'>✅ {label} loaded in {dt:.2f}s</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            badge.markdown(
+                f"<div class='sp-timer sp-timer-fail'>⚠️ {label} failed after {dt:.2f}s</div>",
+                unsafe_allow_html=True,
+            )
+
+
 def yf_history_safe(ticker_str: str, **kwargs):
-    """Fetch yf.Ticker(ticker).history(**kwargs) with retry on 429 / transient errors."""
+    """Fetch yf.Ticker(ticker).history(**kwargs) with retry on 429 / transient errors.
+
+    Uses the shared Chrome session and only sleeps *after* a rate-limit error
+    (not before every call), so warm requests are fast.
+    """
     for attempt in range(_YF_MAX_RETRIES):
         try:
-            time.sleep(_YF_MIN_INTERVAL + random.uniform(0, 0.25))
-            tk = yf.Ticker(ticker_str)
+            tk = _yf_ticker(ticker_str)
             data = tk.history(**kwargs)
             return tk, data
         except Exception as exc:
@@ -40,11 +102,11 @@ def yf_history_safe(ticker_str: str, **kwargs):
             else:
                 raise
     # last-ditch attempt without retry guard
-    tk = yf.Ticker(ticker_str)
+    tk = _yf_ticker(ticker_str)
     return tk, tk.history(**kwargs)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from config import STOCK_SYMBOLS
+from config import STOCK_CATEGORIES, STOCK_SYMBOLS
 from dashboard_utils import (
     merge_resource_urls,
     normalize_congress_pressure,
@@ -149,6 +211,15 @@ h2 { font-size:1.35rem; } h3 { font-size:1.1rem; }
   border-radius:14px; padding:8px 10px 4px;
   box-shadow:0 2px 8px -4px rgba(30,34,51,.08);
 }
+
+/* ── Per-tab load timer badge ────────────────────────────── */
+.sp-timer {
+  display:inline-block; padding:4px 14px; border-radius:999px;
+  font-size:.8rem; font-weight:700; margin:0 0 12px; letter-spacing:.2px;
+}
+.sp-timer-load { background:#eef2ff; color:#4f46e5; border:1px solid #c7d2fe; }
+.sp-timer-done { background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; }
+.sp-timer-fail { background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; }
 </style>
 """, unsafe_allow_html=True)
 st.markdown("""
@@ -255,10 +326,43 @@ def get_recorded_resource_urls() -> list[str]:
 # -----------------------------------------------------------------------
 with st.sidebar:
     st.header("Settings")
-    # Default to a small basket so the first paint is fast. Fetching all 50+
-    # tickers up front is what made the initial load slow and triggered Yahoo
-    # 429 rate-limit errors — users can add more stocks once loaded.
-    selected = st.multiselect("Select stocks", STOCK_SYMBOLS, default=STOCK_SYMBOLS[:6])
+
+    # Category filter — the `# Header` comments in config.yaml become selectable
+    # groups, so you can narrow "Select stocks" to e.g. Technology or Beena Stocks.
+    _cat_names = list(STOCK_CATEGORIES.keys())
+    # Default to "Beena Stocks" on load when present, else all categories.
+    DEFAULT_CATEGORY = "Beena Stocks"
+    _default_cats = [DEFAULT_CATEGORY] if DEFAULT_CATEGORY in _cat_names else _cat_names
+    chosen_cats = st.multiselect(
+        "Category",
+        _cat_names,
+        default=_default_cats,
+        help="Pick one or more categories (from the # headers in config.yaml) to "
+             "filter which tickers appear in 'Select stocks'.",
+    )
+    # Union of tickers in the chosen categories, de-duped, in config order.
+    if chosen_cats:
+        _allowed = {t for c in chosen_cats for t in STOCK_CATEGORIES.get(c, [])}
+        cat_symbols = [t for t in STOCK_SYMBOLS if t in _allowed]
+    else:
+        cat_symbols = list(STOCK_SYMBOLS)
+
+    # "Select stocks" uses session_state (not `default=`, which Streamlit ignores
+    # after the first render) so that changing the Category actually re-selects
+    # the new group's tickers. When one or more categories are chosen and the
+    # choice changed, auto-select every ticker in that category (e.g. all Beena
+    # Stocks on load). Clearing all categories leaves the current picks intact
+    # rather than dumping all ~70 tickers on you.
+    if chosen_cats and st.session_state.get("_prev_chosen_cats") != chosen_cats:
+        st.session_state["selected_stocks"] = cat_symbols
+    st.session_state["_prev_chosen_cats"] = chosen_cats
+    # Keep only tickers that are still valid options for the current filter.
+    st.session_state["selected_stocks"] = [
+        t for t in st.session_state.get("selected_stocks", cat_symbols) if t in cat_symbols
+    ]
+    # Only Summary/Price-History run on load; heavy models stay opt-in, so a
+    # full category still loads reasonably.
+    selected = st.multiselect("Select stocks", cat_symbols, key="selected_stocks")
     period = st.selectbox("History period", ["3mo","6mo","1y","2y","3y","5y"], index=2)
     st.markdown("---")
     st.subheader("Forecasting")
@@ -342,11 +446,10 @@ def load_info(ticker: str) -> dict:
     info: dict = {}
     for _attempt in range(3):
         try:
-            time.sleep(0.4 + random.uniform(0, 0.3))
-            info = yf.Ticker(ticker).info or {}
+            info = _yf_ticker(ticker).info or {}
             if info and info.get("regularMarketPrice") is not None:
                 return info
-            # Empty or missing key fields — might be rate-limited, retry
+            # Empty or missing key fields — might be rate-limited, back off + retry.
             if _attempt < 2:
                 time.sleep(2 ** (_attempt + 1) + random.uniform(0, 1))
         except Exception as _exc:
@@ -859,6 +962,10 @@ def _prewarm_all_tabs(symbols: list[str]) -> None:
     if not symbols:
         return
 
+    # Establish Yahoo's auth "crumb" once before the parallel batch, so the
+    # workers don't each race to bootstrap it (the "Invalid Crumb" 401 race).
+    _warm_yf_crumb()
+
     # Only prewarm what the always-on tabs (Summary + Price History) need, plus
     # any heavy models the user explicitly enabled. Buy Signals / News are now
     # opt-in, so we don't fetch them up front — that keeps first load fast.
@@ -881,8 +988,10 @@ def _prewarm_all_tabs(symbols: list[str]) -> None:
     )
     done = 0
     # Cap workers at task count: avoid spinning idle threads when, say, the
-    # user picked one ticker and Prophet/ARIMA/Master are all off.
-    workers = max(1, min(6, total))
+    # user picked one ticker and Prophet/ARIMA/Master are all off. The shared
+    # Chrome session keeps a higher concurrency reliable, so a full category
+    # (e.g. 18 Beena Stocks) loads quickly.
+    workers = max(1, min(10, total))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(fn) for _, fn in tasks]
         for _ in as_completed(futs):
@@ -924,66 +1033,67 @@ with tab_summary:
         if not run_summary:
             st.info("Enable **Run Summary** above.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL)
-            info_map = _par_progress(load_info, selected, n=3, label="financial metrics")
+            with tab_timer("Summary"):
+                record_resource_urls(YAHOO_FINANCE_URL)
+                info_map = _par_progress(load_info, selected, n=3, label="financial metrics")
 
-            rows = []
-            for t in selected:
-                i = info_map.get(t, {})
-                rows.append({
-                    "Ticker": t,
-                    "Company": (i.get("longName") or t)[:28],
-                    "Sector": i.get("sector", "N/A"),
-                    "Price ($)": i.get("currentPrice") or i.get("regularMarketPrice"),
-                    "Mkt Cap ($B)": round(i["marketCap"] / 1e9, 1) if i.get("marketCap") else None,
-                    "P/E (TTM)": round(i["trailingPE"], 1) if i.get("trailingPE") else None,
-                    "Fwd P/E": round(i["forwardPE"], 1) if i.get("forwardPE") else None,
-                    "EPS": i.get("trailingEps"),
-                    "Div%": round(i["dividendYield"] * 100, 2) if i.get("dividendYield") else None,
-                    "52W High": i.get("fiftyTwoWeekHigh"),
-                    "52W Low": i.get("fiftyTwoWeekLow"),
-                    "Beta": round(i["beta"], 2) if i.get("beta") else None,
-                })
+                rows = []
+                for t in selected:
+                    i = info_map.get(t, {})
+                    rows.append({
+                        "Ticker": t,
+                        "Company": (i.get("longName") or t)[:28],
+                        "Sector": i.get("sector", "N/A"),
+                        "Price ($)": i.get("currentPrice") or i.get("regularMarketPrice"),
+                        "Mkt Cap ($B)": round(i["marketCap"] / 1e9, 1) if i.get("marketCap") else None,
+                        "P/E (TTM)": round(i["trailingPE"], 1) if i.get("trailingPE") else None,
+                        "Fwd P/E": round(i["forwardPE"], 1) if i.get("forwardPE") else None,
+                        "EPS": i.get("trailingEps"),
+                        "Div%": round(i["dividendYield"] * 100, 2) if i.get("dividendYield") else None,
+                        "52W High": i.get("fiftyTwoWeekHigh"),
+                        "52W Low": i.get("fiftyTwoWeekLow"),
+                        "Beta": round(i["beta"], 2) if i.get("beta") else None,
+                    })
 
-            df_s = pd.DataFrame(rows)
+                df_s = pd.DataFrame(rows)
 
-            def _pe_clr(v):
-                if not isinstance(v, (int, float)):
+                def _pe_clr(v):
+                    if not isinstance(v, (int, float)):
+                        return ""
+                    if v > 50:
+                        return "background-color:#ffc7ce;color:#9c0006"
+                    if v < 15:
+                        return "background-color:#c6efce;color:#276221"
                     return ""
-                if v > 50:
-                    return "background-color:#ffc7ce;color:#9c0006"
-                if v < 15:
-                    return "background-color:#c6efce;color:#276221"
-                return ""
 
-            st.dataframe(
-                df_s.style.map(_pe_clr, subset=["P/E (TTM)"]),
-                width="stretch", hide_index=True
-            )
+                st.dataframe(
+                    df_s.style.map(_pe_clr, subset=["P/E (TTM)"]),
+                    width="stretch", hide_index=True
+                )
 
-            # KPI row
-            kc = st.columns(4)
-            pes = [r["P/E (TTM)"] for r in rows if isinstance(r.get("P/E (TTM)"), (int, float))]
-            betas = [r["Beta"] for r in rows if isinstance(r.get("Beta"), (int, float))]
-            divs = [r["Div%"] for r in rows if isinstance(r.get("Div%"), (int, float))]
-            caps = [r["Mkt Cap ($B)"] for r in rows if isinstance(r.get("Mkt Cap ($B)"), (int, float))]
-            kc[0].metric("Avg P/E", f"{sum(pes)/len(pes):.1f}" if pes else "N/A")
-            kc[1].metric("Avg Beta", f"{sum(betas)/len(betas):.2f}" if betas else "N/A")
-            kc[2].metric("Avg Div Yield", f"{sum(divs)/len(divs):.2f}%" if divs else "N/A")
-            kc[3].metric("Total Mkt Cap", f"${sum(caps):.0f}B" if caps else "N/A")
+                # KPI row
+                kc = st.columns(4)
+                pes = [r["P/E (TTM)"] for r in rows if isinstance(r.get("P/E (TTM)"), (int, float))]
+                betas = [r["Beta"] for r in rows if isinstance(r.get("Beta"), (int, float))]
+                divs = [r["Div%"] for r in rows if isinstance(r.get("Div%"), (int, float))]
+                caps = [r["Mkt Cap ($B)"] for r in rows if isinstance(r.get("Mkt Cap ($B)"), (int, float))]
+                kc[0].metric("Avg P/E", f"{sum(pes)/len(pes):.1f}" if pes else "N/A")
+                kc[1].metric("Avg Beta", f"{sum(betas)/len(betas):.2f}" if betas else "N/A")
+                kc[2].metric("Avg Div Yield", f"{sum(divs)/len(divs):.2f}%" if divs else "N/A")
+                kc[3].metric("Total Mkt Cap", f"${sum(caps):.0f}B" if caps else "N/A")
 
-            # Sector chart
-            sc = df_s["Sector"].value_counts().reset_index()
-            sc.columns = ["Sector", "Count"]
-            fig_sec = go.Figure(go.Bar(
-                x=sc["Sector"], y=sc["Count"], marker_color=C_PRIMARY,
-                text=sc["Count"], textposition="outside"
-            ))
-            fig_sec.update_layout(
-                xaxis_title="Sector", yaxis_title="# Stocks",
-                height=320, template="stockpro"
-            )
-            st.plotly_chart(fig_sec, width="stretch")
+                # Sector chart
+                sc = df_s["Sector"].value_counts().reset_index()
+                sc.columns = ["Sector", "Count"]
+                fig_sec = go.Figure(go.Bar(
+                    x=sc["Sector"], y=sc["Count"], marker_color=C_PRIMARY,
+                    text=sc["Count"], textposition="outside"
+                ))
+                fig_sec.update_layout(
+                    xaxis_title="Sector", yaxis_title="# Stocks",
+                    height=320, template="stockpro"
+                )
+                st.plotly_chart(fig_sec, width="stretch")
 
     except Exception as e:
         st.error(f"Summary tab error: {e}")
@@ -1091,103 +1201,59 @@ with tab_top_stocks:
         if not run_top_stocks:
             st.info("Enable **Run S&P 500 Elite Top Stocks screen** above.")
         else:
-            with st.spinner("Screening S&P 500 companies for elite growth, predictability, and moat quality..."):
-                screen_result, screen_error = get_top_stocks_screen_result(
-                    shortlist_predictability_weight=shortlist_predictability_weight,
-                    shortlist_efficiency_weight=shortlist_efficiency_weight,
-                    moat_sector_weight=moat_sector_weight,
-                    moat_fcf_weight=moat_fcf_weight,
-                    moat_ecosystem_weight=moat_ecosystem_weight,
-                    moat_peg_weight=moat_peg_weight,
-                    final_shortlist_weight=final_shortlist_weight,
-                    final_moat_weight=final_moat_weight,
-                )
+            with tab_timer("Elite Stocks screen"):
+                with st.spinner("Screening S&P 500 companies for elite growth, predictability, and moat quality..."):
+                    screen_result, screen_error = get_top_stocks_screen_result(
+                        shortlist_predictability_weight=shortlist_predictability_weight,
+                        shortlist_efficiency_weight=shortlist_efficiency_weight,
+                        moat_sector_weight=moat_sector_weight,
+                        moat_fcf_weight=moat_fcf_weight,
+                        moat_ecosystem_weight=moat_ecosystem_weight,
+                        moat_peg_weight=moat_peg_weight,
+                        final_shortlist_weight=final_shortlist_weight,
+                        final_moat_weight=final_moat_weight,
+                    )
 
-            if screen_error:
-                st.error(screen_error)
-            else:
-                all_rows = screen_result.get("all_rows", pd.DataFrame())
-                quant_pass = screen_result.get("quant_pass", pd.DataFrame())
-                predictability_pass = screen_result.get("predictability_pass", pd.DataFrame())
-                moat_pool = screen_result.get("moat_pool", pd.DataFrame())
-                top_10 = screen_result.get("top_10", pd.DataFrame())
-                universe_size = int(screen_result.get("universe_size", 0))
-                source = screen_result.get("universe_source", "Unknown source")
-
-                if "fallback" in source.lower():
-                    st.warning(f"S&P 500 list could not be loaded live, so the screen used: **{source}**.")
+                if screen_error:
+                    st.error(screen_error)
                 else:
-                    st.success(f"Universe loaded from **{source}**.")
+                    all_rows = screen_result.get("all_rows", pd.DataFrame())
+                    quant_pass = screen_result.get("quant_pass", pd.DataFrame())
+                    predictability_pass = screen_result.get("predictability_pass", pd.DataFrame())
+                    moat_pool = screen_result.get("moat_pool", pd.DataFrame())
+                    top_10 = screen_result.get("top_10", pd.DataFrame())
+                    universe_size = int(screen_result.get("universe_size", 0))
+                    source = screen_result.get("universe_source", "Unknown source")
 
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Universe", f"{universe_size:,}")
-                c2.metric("Quant Pass", f"{len(quant_pass):,}")
-                c3.metric("Predictability Pass", f"{len(predictability_pass):,}")
-                c4.metric("Elite Top 10", f"{len(top_10):,}")
-
-                if top_10.empty:
-                    st.warning("No companies passed the current screen. Try refreshing later in case live fundamentals have changed.")
-                else:
-                    display_cols = [
-                        "Ticker", "Company", "Sector", "Revenue CAGR", "EPS CAGR", "Rule of 40",
-                        "ROIC", "Quarterly Revenue R²", "Positive Surprise Quarters", "Beta",
-                        "FCF Yield", "PEG Ratio", "Final Score", "Moat Notes",
-                    ]
-                    top_display = top_10[display_cols].copy()
-                    st.dataframe(
-                        top_display.style.format({
-                            "Revenue CAGR": "{:.1%}",
-                            "EPS CAGR": "{:.1%}",
-                            "Rule of 40": "{:.1%}",
-                            "ROIC": "{:.1%}",
-                            "Quarterly Revenue R²": "{:.3f}",
-                            "Beta": "{:.2f}",
-                            "FCF Yield": "{:.1%}",
-                            "PEG Ratio": "{:.2f}",
-                            "Final Score": "{:.3f}",
-                        }),
-                        width="stretch",
-                        hide_index=True,
-                    )
-
-                    fig_top = go.Figure()
-                    fig_top.add_trace(
-                        go.Bar(
-                            x=top_10["Ticker"],
-                            y=top_10["Final Score"],
-                            marker_color=C_PRIMARY,
-                            text=top_10["Final Score"].map(lambda v: f"{v:.2f}" if pd.notna(v) else ""),
-                            textposition="outside",
-                        )
-                    )
-                    fig_top.update_layout(
-                        title="Elite Top Stocks Final Ranking",
-                        height=360,
-                        template="stockpro",
-                        yaxis_title="Final Score",
-                    )
-                    st.plotly_chart(fig_top, width="stretch")
-
-                    matching_selected = [ticker for ticker in selected if ticker in set(top_10["Ticker"])]
-                    if matching_selected:
-                        st.info("Selected stocks that also made the final Elite Stocks list: " + ", ".join(matching_selected))
-
-                with st.expander("Show predictability-approved moat pool"):
-                    if moat_pool.empty:
-                        st.caption("No moat-analysis pool available.")
+                    if "fallback" in source.lower():
+                        st.warning(f"S&P 500 list could not be loaded live, so the screen used: **{source}**.")
                     else:
+                        st.success(f"Universe loaded from **{source}**.")
+
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("Universe", f"{universe_size:,}")
+                    c2.metric("Quant Pass", f"{len(quant_pass):,}")
+                    c3.metric("Predictability Pass", f"{len(predictability_pass):,}")
+                    c4.metric("Elite Top 10", f"{len(top_10):,}")
+
+                    if top_10.empty:
+                        st.warning("No companies passed the current screen. Try refreshing later in case live fundamentals have changed.")
+                    else:
+                        display_cols = [
+                            "Ticker", "Company", "Sector", "Revenue CAGR", "EPS CAGR", "Rule of 40",
+                            "ROIC", "Quarterly Revenue R²", "Positive Surprise Quarters", "Beta",
+                            "FCF Yield", "PEG Ratio", "Final Score", "Moat Notes",
+                        ]
+                        top_display = top_10[display_cols].copy()
                         st.dataframe(
-                            moat_pool[[
-                                "Ticker", "Company", "Sector", "Shortlist Score", "Predictability Score",
-                                "Moat Score", "Sector Dominance Score", "FCF Quality Score",
-                                "Ecosystem Score", "PEG Ratio", "Final Score", "Moat Notes",
-                            ]].style.format({
-                                "Shortlist Score": "{:.3f}",
-                                "Predictability Score": "{:.3f}",
-                                "Moat Score": "{:.3f}",
-                                "Sector Dominance Score": "{:.3f}",
-                                "FCF Quality Score": "{:.3f}",
-                                "Ecosystem Score": "{:.3f}",
+                            top_display.style.format({
+                                "Revenue CAGR": "{:.1%}",
+                                "EPS CAGR": "{:.1%}",
+                                "Rule of 40": "{:.1%}",
+                                "ROIC": "{:.1%}",
+                                "Quarterly Revenue R²": "{:.3f}",
+                                "Beta": "{:.2f}",
+                                "FCF Yield": "{:.1%}",
                                 "PEG Ratio": "{:.2f}",
                                 "Final Score": "{:.3f}",
                             }),
@@ -1195,67 +1261,112 @@ with tab_top_stocks:
                             hide_index=True,
                         )
 
-                with st.expander("Show all quantitative-screen passers"):
-                    if quant_pass.empty:
-                        st.caption("No companies passed the quantitative screen.")
-                    else:
-                        st.dataframe(
-                            quant_pass[[
-                                "Ticker", "Company", "Sector", "Revenue CAGR", "EPS CAGR",
-                                "Rule of 40", "ROIC", "Quarterly Revenue R²",
-                                "Positive Surprise Quarters", "Shortlist Score",
-                            ]].style.format({
-                                "Revenue CAGR": "{:.1%}",
-                                "EPS CAGR": "{:.1%}",
-                                "Rule of 40": "{:.1%}",
-                                "ROIC": "{:.1%}",
-                                "Quarterly Revenue R²": "{:.3f}",
-                                "Shortlist Score": "{:.3f}",
-                            }),
-                            width="stretch",
-                            hide_index=True,
+                        fig_top = go.Figure()
+                        fig_top.add_trace(
+                            go.Bar(
+                                x=top_10["Ticker"],
+                                y=top_10["Final Score"],
+                                marker_color=C_PRIMARY,
+                                text=top_10["Final Score"].map(lambda v: f"{v:.2f}" if pd.notna(v) else ""),
+                                textposition="outside",
+                            )
                         )
+                        fig_top.update_layout(
+                            title="Elite Top Stocks Final Ranking",
+                            height=360,
+                            template="stockpro",
+                            yaxis_title="Final Score",
+                        )
+                        st.plotly_chart(fig_top, width="stretch")
 
-                with st.expander("Show companies that passed the predictability test"):
-                    if predictability_pass.empty:
-                        st.caption("No companies passed the predictability test.")
-                    else:
-                        st.dataframe(
-                            predictability_pass[[
-                                "Ticker", "Company", "Sector", "Quarterly Revenue R²",
-                                "Positive Surprise Quarters", "Earnings Surprise Std (%)",
-                                "Beta", "Low-Vol Growth", "Predictability Score", "Final Score",
-                            ]].style.format({
-                                "Quarterly Revenue R²": "{:.3f}",
-                                "Earnings Surprise Std (%)": "{:.2f}",
-                                "Beta": "{:.2f}",
-                                "Predictability Score": "{:.3f}",
-                                "Final Score": "{:.3f}",
-                            }),
-                            width="stretch",
-                            hide_index=True,
-                        )
+                        matching_selected = [ticker for ticker in selected if ticker in set(top_10["Ticker"])]
+                        if matching_selected:
+                            st.info("Selected stocks that also made the final Elite Stocks list: " + ", ".join(matching_selected))
 
-                with st.expander("Show full screened universe"):
-                    if all_rows.empty:
-                        st.caption("No screen results available.")
-                    else:
-                        st.dataframe(
-                            all_rows[[
-                                "Ticker", "Company", "Sector", "Passed Quant Screen",
-                                "Passed Predictability Test", "Revenue CAGR", "EPS CAGR",
-                                "Rule of 40", "ROIC", "Quarterly Revenue R²", "Final Score",
-                            ]].style.format({
-                                "Revenue CAGR": "{:.1%}",
-                                "EPS CAGR": "{:.1%}",
-                                "Rule of 40": "{:.1%}",
-                                "ROIC": "{:.1%}",
-                                "Quarterly Revenue R²": "{:.3f}",
-                                "Final Score": "{:.3f}",
-                            }),
-                            width="stretch",
-                            hide_index=True,
-                        )
+                    with st.expander("Show predictability-approved moat pool"):
+                        if moat_pool.empty:
+                            st.caption("No moat-analysis pool available.")
+                        else:
+                            st.dataframe(
+                                moat_pool[[
+                                    "Ticker", "Company", "Sector", "Shortlist Score", "Predictability Score",
+                                    "Moat Score", "Sector Dominance Score", "FCF Quality Score",
+                                    "Ecosystem Score", "PEG Ratio", "Final Score", "Moat Notes",
+                                ]].style.format({
+                                    "Shortlist Score": "{:.3f}",
+                                    "Predictability Score": "{:.3f}",
+                                    "Moat Score": "{:.3f}",
+                                    "Sector Dominance Score": "{:.3f}",
+                                    "FCF Quality Score": "{:.3f}",
+                                    "Ecosystem Score": "{:.3f}",
+                                    "PEG Ratio": "{:.2f}",
+                                    "Final Score": "{:.3f}",
+                                }),
+                                width="stretch",
+                                hide_index=True,
+                            )
+
+                    with st.expander("Show all quantitative-screen passers"):
+                        if quant_pass.empty:
+                            st.caption("No companies passed the quantitative screen.")
+                        else:
+                            st.dataframe(
+                                quant_pass[[
+                                    "Ticker", "Company", "Sector", "Revenue CAGR", "EPS CAGR",
+                                    "Rule of 40", "ROIC", "Quarterly Revenue R²",
+                                    "Positive Surprise Quarters", "Shortlist Score",
+                                ]].style.format({
+                                    "Revenue CAGR": "{:.1%}",
+                                    "EPS CAGR": "{:.1%}",
+                                    "Rule of 40": "{:.1%}",
+                                    "ROIC": "{:.1%}",
+                                    "Quarterly Revenue R²": "{:.3f}",
+                                    "Shortlist Score": "{:.3f}",
+                                }),
+                                width="stretch",
+                                hide_index=True,
+                            )
+
+                    with st.expander("Show companies that passed the predictability test"):
+                        if predictability_pass.empty:
+                            st.caption("No companies passed the predictability test.")
+                        else:
+                            st.dataframe(
+                                predictability_pass[[
+                                    "Ticker", "Company", "Sector", "Quarterly Revenue R²",
+                                    "Positive Surprise Quarters", "Earnings Surprise Std (%)",
+                                    "Beta", "Low-Vol Growth", "Predictability Score", "Final Score",
+                                ]].style.format({
+                                    "Quarterly Revenue R²": "{:.3f}",
+                                    "Earnings Surprise Std (%)": "{:.2f}",
+                                    "Beta": "{:.2f}",
+                                    "Predictability Score": "{:.3f}",
+                                    "Final Score": "{:.3f}",
+                                }),
+                                width="stretch",
+                                hide_index=True,
+                            )
+
+                    with st.expander("Show full screened universe"):
+                        if all_rows.empty:
+                            st.caption("No screen results available.")
+                        else:
+                            st.dataframe(
+                                all_rows[[
+                                    "Ticker", "Company", "Sector", "Passed Quant Screen",
+                                    "Passed Predictability Test", "Revenue CAGR", "EPS CAGR",
+                                    "Rule of 40", "ROIC", "Quarterly Revenue R²", "Final Score",
+                                ]].style.format({
+                                    "Revenue CAGR": "{:.1%}",
+                                    "EPS CAGR": "{:.1%}",
+                                    "Rule of 40": "{:.1%}",
+                                    "ROIC": "{:.1%}",
+                                    "Quarterly Revenue R²": "{:.3f}",
+                                    "Final Score": "{:.3f}",
+                                }),
+                                width="stretch",
+                                hide_index=True,
+                            )
 
     except Exception as e:
         st.error(f"Top Stocks error: {e}")
@@ -1270,28 +1381,29 @@ with tab_top_stocks:
         if not run_gainers:
             st.info("Enable **Run Top 50 Gainers** above.")
         else:
-            with st.spinner("Fetching 3-year price data for S&P 500 universe..."):
-                universe_syms, _ = load_sp500_universe()
-                gainers_df = _top_price_gainers(tuple(universe_syms), "3y", 60, "Price 3Y Ago ($)")
+            with tab_timer("Top 50 Gainers (3Y)"):
+                with st.spinner("Fetching 3-year price data for S&P 500 universe..."):
+                    universe_syms, _ = load_sp500_universe()
+                    gainers_df = _top_price_gainers(tuple(universe_syms), "3y", 60, "Price 3Y Ago ($)")
 
-            if gainers_df.empty:
-                st.warning(
-                    "Could not retrieve price data — Yahoo is likely rate-limiting this "
-                    "500-stock scan. Wait a few minutes and retry, or set a free-tier "
-                    "`TWELVEDATA_API_KEY` / `FMP_API_KEY` as a fallback (see README)."
-                )
-            else:
-                st.dataframe(
-                    gainers_df.style.format({
-                        "Market Cap": _fmt_mcap,
-                        "Dividend Yield (%)": _fmt_div,
-                        "Price 3Y Ago ($)": "${:.2f}",
-                        "Current Price ($)": "${:.2f}",
-                        "Change ($)": "${:+.2f}",
-                        "Change (%)": "{:+.1f}%",
-                    }).map(_clr_pct, subset=["Change (%)"]),
-                    width="stretch",
-                )
+                if gainers_df.empty:
+                    st.warning(
+                        "Could not retrieve price data — Yahoo is likely rate-limiting this "
+                        "500-stock scan. Wait a few minutes and retry, or set a free-tier "
+                        "`TWELVEDATA_API_KEY` / `FMP_API_KEY` as a fallback (see README)."
+                    )
+                else:
+                    st.dataframe(
+                        gainers_df.style.format({
+                            "Market Cap": _fmt_mcap,
+                            "Dividend Yield (%)": _fmt_div,
+                            "Price 3Y Ago ($)": "${:.2f}",
+                            "Current Price ($)": "${:.2f}",
+                            "Change ($)": "${:+.2f}",
+                            "Change (%)": "{:+.1f}%",
+                        }).map(_clr_pct, subset=["Change (%)"]),
+                        width="stretch",
+                    )
 
     except Exception as e:
         st.error(f"Top 50 Gainers error: {e}")
@@ -1306,28 +1418,29 @@ with tab_top_stocks:
         if not run_gainers_1y:
             st.info("Enable **Run Top 50 Gainers (1Y)** above.")
         else:
-            with st.spinner("Fetching 1-year price data for S&P 500 universe..."):
-                universe_syms_1y, _ = load_sp500_universe()
-                gainers_1y_df = _top_price_gainers(tuple(universe_syms_1y), "1y", 20, "Price 1Y Ago ($)")
+            with tab_timer("Top 50 Gainers (1Y)"):
+                with st.spinner("Fetching 1-year price data for S&P 500 universe..."):
+                    universe_syms_1y, _ = load_sp500_universe()
+                    gainers_1y_df = _top_price_gainers(tuple(universe_syms_1y), "1y", 20, "Price 1Y Ago ($)")
 
-            if gainers_1y_df.empty:
-                st.warning(
-                    "Could not retrieve price data — Yahoo is likely rate-limiting this "
-                    "500-stock scan. Wait a few minutes and retry, or set a free-tier "
-                    "`TWELVEDATA_API_KEY` / `FMP_API_KEY` as a fallback (see README)."
-                )
-            else:
-                st.dataframe(
-                    gainers_1y_df.style.format({
-                        "Market Cap": _fmt_mcap,
-                        "Dividend Yield (%)": _fmt_div,
-                        "Price 1Y Ago ($)": "${:.2f}",
-                        "Current Price ($)": "${:.2f}",
-                        "Change ($)": "${:+.2f}",
-                        "Change (%)": "{:+.1f}%",
-                    }).map(_clr_pct, subset=["Change (%)"]),
-                    width="stretch",
-                )
+                if gainers_1y_df.empty:
+                    st.warning(
+                        "Could not retrieve price data — Yahoo is likely rate-limiting this "
+                        "500-stock scan. Wait a few minutes and retry, or set a free-tier "
+                        "`TWELVEDATA_API_KEY` / `FMP_API_KEY` as a fallback (see README)."
+                    )
+                else:
+                    st.dataframe(
+                        gainers_1y_df.style.format({
+                            "Market Cap": _fmt_mcap,
+                            "Dividend Yield (%)": _fmt_div,
+                            "Price 1Y Ago ($)": "${:.2f}",
+                            "Current Price ($)": "${:.2f}",
+                            "Change ($)": "${:+.2f}",
+                            "Change (%)": "{:+.1f}%",
+                        }).map(_clr_pct, subset=["Change (%)"]),
+                        width="stretch",
+                    )
 
     except Exception as e:
         st.error(f"Top 50 Gainers (1Y) error: {e}")
@@ -1375,173 +1488,174 @@ with tab_top_stocks:
         elif changes_df.empty:
             st.warning("Could not retrieve S&P 500 changes data.")
         else:
-            # Identify the date column
-            date_col = None
-            for c in changes_df.columns:
-                if "date" in c.lower():
-                    date_col = c
-                    break
-            if date_col is None:
-                date_col = changes_df.columns[0]
+            with tab_timer("S&P 500 changes"):
+                # Identify the date column
+                date_col = None
+                for c in changes_df.columns:
+                    if "date" in c.lower():
+                        date_col = c
+                        break
+                if date_col is None:
+                    date_col = changes_df.columns[0]
 
-            changes_df[date_col] = pd.to_datetime(changes_df[date_col], errors="coerce")
-            one_year_ago = pd.Timestamp.now() - pd.Timedelta(days=365)
-            recent = changes_df[changes_df[date_col] >= one_year_ago].copy()
+                changes_df[date_col] = pd.to_datetime(changes_df[date_col], errors="coerce")
+                one_year_ago = pd.Timestamp.now() - pd.Timedelta(days=365)
+                recent = changes_df[changes_df[date_col] >= one_year_ago].copy()
 
-            if recent.empty:
-                st.info("No S&P 500 membership changes found in the last year.")
-            else:
-                # Identify added / removed ticker columns
-                added_ticker_col = None
-                added_name_col = None
-                removed_ticker_col = None
-                removed_name_col = None
-                reason_col = None
-                for c in recent.columns:
-                    cl = c.lower()
-                    if "added" in cl and "ticker" in cl:
-                        added_ticker_col = c
-                    elif "added" in cl and ("security" in cl or "name" in cl):
-                        added_name_col = c
-                    elif "removed" in cl and "ticker" in cl:
-                        removed_ticker_col = c
-                    elif "removed" in cl and ("security" in cl or "name" in cl):
-                        removed_name_col = c
-                    elif "reason" in cl:
-                        reason_col = c
+                if recent.empty:
+                    st.info("No S&P 500 membership changes found in the last year.")
+                else:
+                    # Identify added / removed ticker columns
+                    added_ticker_col = None
+                    added_name_col = None
+                    removed_ticker_col = None
+                    removed_name_col = None
+                    reason_col = None
+                    for c in recent.columns:
+                        cl = c.lower()
+                        if "added" in cl and "ticker" in cl:
+                            added_ticker_col = c
+                        elif "added" in cl and ("security" in cl or "name" in cl):
+                            added_name_col = c
+                        elif "removed" in cl and "ticker" in cl:
+                            removed_ticker_col = c
+                        elif "removed" in cl and ("security" in cl or "name" in cl):
+                            removed_name_col = c
+                        elif "reason" in cl:
+                            reason_col = c
 
-                # -- Fetch price / market-cap data for all tickers in changes --
-                @st.cache_data(ttl=3600, show_spinner=False)
-                def _fetch_change_prices(tickers_tuple: tuple) -> dict:
-                    """Return {ticker: {price_1y, price_now, mcap}} via yfinance."""
-                    def _one(sym):
-                        try:
-                            tk, hist = yf_history_safe(sym, period="1y")
-                            if hist.empty:
+                    # -- Fetch price / market-cap data for all tickers in changes --
+                    @st.cache_data(ttl=3600, show_spinner=False)
+                    def _fetch_change_prices(tickers_tuple: tuple) -> dict:
+                        """Return {ticker: {price_1y, price_now, mcap}} via yfinance."""
+                        def _one(sym):
+                            try:
+                                tk, hist = yf_history_safe(sym, period="1y")
+                                if hist.empty:
+                                    return sym, {}
+                                hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
+                                close = hist["Close"].dropna()
+                                price_1y = float(close.iloc[0]) if len(close) > 0 else None
+                                price_now = float(close.iloc[-1]) if len(close) > 0 else None
+                                info = tk.info or {}
+                                mcap = info.get("marketCap", None)
+                                return sym, {"price_1y": price_1y, "price_now": price_now, "mcap": mcap}
+                            except Exception:
                                 return sym, {}
-                            hist.index = hist.index.tz_localize(None) if hist.index.tz else hist.index
-                            close = hist["Close"].dropna()
-                            price_1y = float(close.iloc[0]) if len(close) > 0 else None
-                            price_now = float(close.iloc[-1]) if len(close) > 0 else None
-                            info = tk.info or {}
-                            mcap = info.get("marketCap", None)
-                            return sym, {"price_1y": price_1y, "price_now": price_now, "mcap": mcap}
-                        except Exception:
-                            return sym, {}
-                    out = {}
-                    with ThreadPoolExecutor(max_workers=5) as ex:
-                        for sym, data in ex.map(lambda s: _one(s), tickers_tuple):
-                            out[sym] = data
-                    return out
+                        out = {}
+                        with ThreadPoolExecutor(max_workers=5) as ex:
+                            for sym, data in ex.map(lambda s: _one(s), tickers_tuple):
+                                out[sym] = data
+                        return out
 
-                all_change_tickers = set()
-                if added_ticker_col:
-                    all_change_tickers.update(
-                        recent[added_ticker_col].dropna().astype(str).str.strip().loc[lambda s: s != ""].tolist()
-                    )
-                if removed_ticker_col:
-                    all_change_tickers.update(
-                        recent[removed_ticker_col].dropna().astype(str).str.strip().loc[lambda s: s != ""].tolist()
-                    )
-
-                price_data = {}
-                if all_change_tickers:
-                    with st.spinner(f"Fetching price data for {len(all_change_tickers)} tickers..."):
-                        price_data = _fetch_change_prices(tuple(sorted(all_change_tickers)))
-
-                def _fmt_mcap_chg(val):
-                    if not isinstance(val, (int, float)) or pd.isna(val):
-                        return "N/A"
-                    if val >= 1e12:
-                        return f"${val/1e12:.2f}T"
-                    if val >= 1e9:
-                        return f"${val/1e9:.1f}B"
-                    if val >= 1e6:
-                        return f"${val/1e6:.0f}M"
-                    return f"${val:,.0f}"
-
-                def _enrich(disp_df, ticker_col_name):
-                    """Add Price 1Y Ago, Current Price, Market Cap columns."""
-                    p1y, pnow, mcaps = [], [], []
-                    for t in disp_df[ticker_col_name]:
-                        d = price_data.get(str(t).strip(), {})
-                        p1y.append(d.get("price_1y"))
-                        pnow.append(d.get("price_now"))
-                        mcaps.append(d.get("mcap"))
-                    disp_df["Price 1Y Ago ($)"] = p1y
-                    disp_df["Current Price ($)"] = pnow
-                    disp_df["Market Cap"] = mcaps
-                    return disp_df
-
-                # ── Newly Joined ──
-                st.subheader("🟢 Newly Added to S&P 500 (Last Year)")
-                if added_ticker_col:
-                    joined = recent[recent[added_ticker_col].notna() & (recent[added_ticker_col].astype(str).str.strip() != "")].copy()
-                    if joined.empty:
-                        st.info("No additions found in the last year.")
-                    else:
-                        display_cols = [date_col, added_ticker_col]
-                        if added_name_col:
-                            display_cols.append(added_name_col)
-                        if reason_col:
-                            display_cols.append(reason_col)
-                        disp = joined[display_cols].copy()
-                        disp[date_col] = disp[date_col].dt.strftime("%b %d, %Y")
-                        disp = disp.rename(columns={
-                            date_col: "Effective Date",
-                            added_ticker_col: "Ticker",
-                            **(({added_name_col: "Company"}) if added_name_col else {}),
-                            **(({reason_col: "Reason"}) if reason_col else {}),
-                        })
-                        disp = _enrich(disp, "Ticker")
-                        disp = disp.reset_index(drop=True)
-                        disp.index = disp.index + 1
-                        disp.index.name = "#"
-                        st.dataframe(
-                            disp.style.format({
-                                "Price 1Y Ago ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
-                                "Current Price ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
-                                "Market Cap": _fmt_mcap_chg,
-                            }),
-                            width="stretch",
+                    all_change_tickers = set()
+                    if added_ticker_col:
+                        all_change_tickers.update(
+                            recent[added_ticker_col].dropna().astype(str).str.strip().loc[lambda s: s != ""].tolist()
                         )
-                else:
-                    st.warning("Could not identify the 'Added' ticker column in the changes table.")
-
-                # ── Removed ──
-                st.subheader("🔴 Removed from S&P 500 (Last Year)")
-                if removed_ticker_col:
-                    left = recent[recent[removed_ticker_col].notna() & (recent[removed_ticker_col].astype(str).str.strip() != "")].copy()
-                    if left.empty:
-                        st.info("No removals found in the last year.")
-                    else:
-                        display_cols = [date_col, removed_ticker_col]
-                        if removed_name_col:
-                            display_cols.append(removed_name_col)
-                        if reason_col:
-                            display_cols.append(reason_col)
-                        disp = left[display_cols].copy()
-                        disp[date_col] = disp[date_col].dt.strftime("%b %d, %Y")
-                        disp = disp.rename(columns={
-                            date_col: "Effective Date",
-                            removed_ticker_col: "Ticker",
-                            **(({removed_name_col: "Company"}) if removed_name_col else {}),
-                            **(({reason_col: "Reason"}) if reason_col else {}),
-                        })
-                        disp = _enrich(disp, "Ticker")
-                        disp = disp.reset_index(drop=True)
-                        disp.index = disp.index + 1
-                        disp.index.name = "#"
-                        st.dataframe(
-                            disp.style.format({
-                                "Price 1Y Ago ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
-                                "Current Price ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
-                                "Market Cap": _fmt_mcap_chg,
-                            }),
-                            width="stretch",
+                    if removed_ticker_col:
+                        all_change_tickers.update(
+                            recent[removed_ticker_col].dropna().astype(str).str.strip().loc[lambda s: s != ""].tolist()
                         )
-                else:
-                    st.warning("Could not identify the 'Removed' ticker column in the changes table.")
+
+                    price_data = {}
+                    if all_change_tickers:
+                        with st.spinner(f"Fetching price data for {len(all_change_tickers)} tickers..."):
+                            price_data = _fetch_change_prices(tuple(sorted(all_change_tickers)))
+
+                    def _fmt_mcap_chg(val):
+                        if not isinstance(val, (int, float)) or pd.isna(val):
+                            return "N/A"
+                        if val >= 1e12:
+                            return f"${val/1e12:.2f}T"
+                        if val >= 1e9:
+                            return f"${val/1e9:.1f}B"
+                        if val >= 1e6:
+                            return f"${val/1e6:.0f}M"
+                        return f"${val:,.0f}"
+
+                    def _enrich(disp_df, ticker_col_name):
+                        """Add Price 1Y Ago, Current Price, Market Cap columns."""
+                        p1y, pnow, mcaps = [], [], []
+                        for t in disp_df[ticker_col_name]:
+                            d = price_data.get(str(t).strip(), {})
+                            p1y.append(d.get("price_1y"))
+                            pnow.append(d.get("price_now"))
+                            mcaps.append(d.get("mcap"))
+                        disp_df["Price 1Y Ago ($)"] = p1y
+                        disp_df["Current Price ($)"] = pnow
+                        disp_df["Market Cap"] = mcaps
+                        return disp_df
+
+                    # ── Newly Joined ──
+                    st.subheader("🟢 Newly Added to S&P 500 (Last Year)")
+                    if added_ticker_col:
+                        joined = recent[recent[added_ticker_col].notna() & (recent[added_ticker_col].astype(str).str.strip() != "")].copy()
+                        if joined.empty:
+                            st.info("No additions found in the last year.")
+                        else:
+                            display_cols = [date_col, added_ticker_col]
+                            if added_name_col:
+                                display_cols.append(added_name_col)
+                            if reason_col:
+                                display_cols.append(reason_col)
+                            disp = joined[display_cols].copy()
+                            disp[date_col] = disp[date_col].dt.strftime("%b %d, %Y")
+                            disp = disp.rename(columns={
+                                date_col: "Effective Date",
+                                added_ticker_col: "Ticker",
+                                **(({added_name_col: "Company"}) if added_name_col else {}),
+                                **(({reason_col: "Reason"}) if reason_col else {}),
+                            })
+                            disp = _enrich(disp, "Ticker")
+                            disp = disp.reset_index(drop=True)
+                            disp.index = disp.index + 1
+                            disp.index.name = "#"
+                            st.dataframe(
+                                disp.style.format({
+                                    "Price 1Y Ago ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                    "Current Price ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                    "Market Cap": _fmt_mcap_chg,
+                                }),
+                                width="stretch",
+                            )
+                    else:
+                        st.warning("Could not identify the 'Added' ticker column in the changes table.")
+
+                    # ── Removed ──
+                    st.subheader("🔴 Removed from S&P 500 (Last Year)")
+                    if removed_ticker_col:
+                        left = recent[recent[removed_ticker_col].notna() & (recent[removed_ticker_col].astype(str).str.strip() != "")].copy()
+                        if left.empty:
+                            st.info("No removals found in the last year.")
+                        else:
+                            display_cols = [date_col, removed_ticker_col]
+                            if removed_name_col:
+                                display_cols.append(removed_name_col)
+                            if reason_col:
+                                display_cols.append(reason_col)
+                            disp = left[display_cols].copy()
+                            disp[date_col] = disp[date_col].dt.strftime("%b %d, %Y")
+                            disp = disp.rename(columns={
+                                date_col: "Effective Date",
+                                removed_ticker_col: "Ticker",
+                                **(({removed_name_col: "Company"}) if removed_name_col else {}),
+                                **(({reason_col: "Reason"}) if reason_col else {}),
+                            })
+                            disp = _enrich(disp, "Ticker")
+                            disp = disp.reset_index(drop=True)
+                            disp.index = disp.index + 1
+                            disp.index.name = "#"
+                            st.dataframe(
+                                disp.style.format({
+                                    "Price 1Y Ago ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                    "Current Price ($)": lambda v: f"${v:.2f}" if isinstance(v, (int, float)) and pd.notna(v) else "N/A",
+                                    "Market Cap": _fmt_mcap_chg,
+                                }),
+                                width="stretch",
+                            )
+                    else:
+                        st.warning("Could not identify the 'Removed' ticker column in the changes table.")
 
     except Exception as e:
         st.error(f"S&P 500 Membership Changes error: {e}")
@@ -1559,89 +1673,87 @@ with tab_targets:
         if not run_t:
             st.info("Enable **Run Price Targets** above.")
         else:
-            tgt = []
-            record_resource_urls(YAHOO_FINANCE_URL)
-            _pt_prog = st.progress(0)
-            _pt_status = st.empty()
-            for i, t in enumerate(selected):
-                _pt_prog.progress((i + 1) / len(selected))
-                _pt_status.caption(f"⏳ Price targets: {i + 1} / {len(selected)} — {t}")
-                if i > 0:
-                    time.sleep(0.5 + random.uniform(0, 0.5))
-                r = prophet_multi_horizon(t)
-                if r:
-                    def _f(p, c):
-                        if not p:
-                            return "N/A"
-                        arrow = "\u25b2" if (c or 0) > 0 else "\u25bc"
-                        return f"${p:.2f} ({arrow}{abs(c or 0):.1f}%)"
+            with tab_timer("Price Targets"):
+                tgt = []
+                record_resource_urls(YAHOO_FINANCE_URL)
 
-                    tgt.append({
-                        "Ticker": t, "Current ($)": r["current"],
-                        "+30 Days": _f(r["p30"], r["chg30"]),
-                        "+180 Days": _f(r["p180"], r["chg180"]),
-                        "+1 Year": _f(r["p365"], r["chg365"]),
-                        "30d%": r["chg30"], "180d%": r["chg180"], "1yr%": r["chg365"],
-                    })
-            _pt_prog.empty()
-            _pt_status.caption(f"✅ Price targets: {len(selected)} / {len(selected)}")
+                def _f(p, c):
+                    if not p:
+                        return "N/A"
+                    arrow = "▲" if (c or 0) > 0 else "▼"
+                    return f"${p:.2f} ({arrow}{abs(c or 0):.1f}%)"
 
-            if not tgt:
-                st.error("No forecasts available. Run: pip install prophet")
-            else:
-                df_t = pd.DataFrame(tgt)
-                st.dataframe(
-                    df_t[["Ticker","Current ($)","+30 Days","30d%","+180 Days","180d%","+1 Year","1yr%"]].style.map(
-                        _clr_pct, subset=["30d%","180d%","1yr%"]
-                    ),
-                    width="stretch", hide_index=True
-                )
-
-                st.subheader("Individual Charts")
+                # Run every ticker's Prophet fit in parallel. Prophet (cmdstanpy) is
+                # native and releases the GIL, so threads give a real speedup - much
+                # faster than the old one-at-a-time loop with per-ticker sleeps.
+                pt_results = _par_progress(prophet_multi_horizon, selected, n=6, label="price targets")
                 for t in selected:
-                    r = prophet_multi_horizon(t)
-                    if not r or not len(r.get("ds_forecast", [])):
-                        continue
-                    label = f"{t}  |  Now:${r['current']:.2f}  30d:${r.get('p30') or 0:.2f}  180d:${r.get('p180') or 0:.2f}  1yr:${r.get('p365') or 0:.2f}"
-                    with st.expander(label):
-                        fig = go.Figure()
-                        dh = pd.to_datetime(r["ds_history"])
-                        df_fc = pd.to_datetime(r["ds_forecast"])
-                        fig.add_trace(go.Scatter(x=dh, y=r["y_history"], name="Historical",
-                                                  mode="lines", line={"color": C_PRIMARY}))
-                        fig.add_trace(go.Scatter(
-                            x=list(df_fc) + list(df_fc[::-1]),
-                            y=list(r["yhat_upper"]) + list(r["yhat_lower"][::-1]),
-                            fill="toself", fillcolor="rgba(0,180,100,0.1)",
-                            line={"color": "rgba(0,0,0,0)"}, name="90% CI"
-                        ))
-                        fig.add_trace(go.Scatter(x=df_fc, y=r["yhat"], name="Forecast",
-                                                  mode="lines", line={"color": "green", "width": 2}))
-                        today = pd.Timestamp.now()
-                        fc_s = pd.Series(r["yhat"], index=df_fc)
-                        for days, lbl, col in [(30, "+30d", "blue"), (180, "+180d", "purple"), (365, "+1yr", "red")]:
-                            near = fc_s[fc_s.index >= today + pd.Timedelta(days=days)]
-                            if not near.empty:
-                                fig.add_trace(go.Scatter(
-                                    x=[near.index[0]], y=[near.iloc[0]], mode="markers+text",
-                                    marker={"size": 12, "color": col, "symbol": "diamond"},
-                                    text=[f"{lbl}:${near.iloc[0]:.2f}"],
-                                    textposition="top center", name=lbl
-                                ))
-                        for yr in range(dh.min().year, pd.to_datetime(df_fc[-1]).year + 2):
-                            fig.add_vline(
-                                x=pd.Timestamp(f"{yr}-01-01").timestamp() * 1000,
-                                line_dash="dot", line_color="lightgray", line_width=1,
-                                annotation_text=str(yr), annotation_position="top"
-                            )
-                        fig.update_layout(title=f"{t} \u2014 Price Targets", xaxis_title="Date",
-                                          yaxis_title="Price ($)", height=560, template="stockpro")
-                        st.plotly_chart(fig, width="stretch")
-                        c1, c2, c3, c4 = st.columns(4)
-                        c1.metric("Current", f"${r['current']:.2f}")
-                        c2.metric("+30d", f"${r.get('p30') or 0:.2f}", delta=f"{r.get('chg30') or 0:+.1f}%")
-                        c3.metric("+180d", f"${r.get('p180') or 0:.2f}", delta=f"{r.get('chg180') or 0:+.1f}%")
-                        c4.metric("+1yr", f"${r.get('p365') or 0:.2f}", delta=f"{r.get('chg365') or 0:+.1f}%")
+                    r = pt_results.get(t)
+                    if r:
+                        tgt.append({
+                            "Ticker": t, "Current ($)": r["current"],
+                            "+30 Days": _f(r["p30"], r["chg30"]),
+                            "+180 Days": _f(r["p180"], r["chg180"]),
+                            "+1 Year": _f(r["p365"], r["chg365"]),
+                            "30d%": r["chg30"], "180d%": r["chg180"], "1yr%": r["chg365"],
+                        })
+
+                if not tgt:
+                    st.error("No forecasts available. Run: pip install prophet")
+                else:
+                    df_t = pd.DataFrame(tgt)
+                    st.dataframe(
+                        df_t[["Ticker","Current ($)","+30 Days","30d%","+180 Days","180d%","+1 Year","1yr%"]].style.map(
+                            _clr_pct, subset=["30d%","180d%","1yr%"]
+                        ),
+                        width="stretch", hide_index=True
+                    )
+
+                    st.subheader("Individual Charts")
+                    for t in selected:
+                        r = prophet_multi_horizon(t)
+                        if not r or not len(r.get("ds_forecast", [])):
+                            continue
+                        label = f"{t}  |  Now:${r['current']:.2f}  30d:${r.get('p30') or 0:.2f}  180d:${r.get('p180') or 0:.2f}  1yr:${r.get('p365') or 0:.2f}"
+                        with st.expander(label):
+                            fig = go.Figure()
+                            dh = pd.to_datetime(r["ds_history"])
+                            df_fc = pd.to_datetime(r["ds_forecast"])
+                            fig.add_trace(go.Scatter(x=dh, y=r["y_history"], name="Historical",
+                                                      mode="lines", line={"color": C_PRIMARY}))
+                            fig.add_trace(go.Scatter(
+                                x=list(df_fc) + list(df_fc[::-1]),
+                                y=list(r["yhat_upper"]) + list(r["yhat_lower"][::-1]),
+                                fill="toself", fillcolor="rgba(0,180,100,0.1)",
+                                line={"color": "rgba(0,0,0,0)"}, name="90% CI"
+                            ))
+                            fig.add_trace(go.Scatter(x=df_fc, y=r["yhat"], name="Forecast",
+                                                      mode="lines", line={"color": "green", "width": 2}))
+                            today = pd.Timestamp.now()
+                            fc_s = pd.Series(r["yhat"], index=df_fc)
+                            for days, lbl, col in [(30, "+30d", "blue"), (180, "+180d", "purple"), (365, "+1yr", "red")]:
+                                near = fc_s[fc_s.index >= today + pd.Timedelta(days=days)]
+                                if not near.empty:
+                                    fig.add_trace(go.Scatter(
+                                        x=[near.index[0]], y=[near.iloc[0]], mode="markers+text",
+                                        marker={"size": 12, "color": col, "symbol": "diamond"},
+                                        text=[f"{lbl}:${near.iloc[0]:.2f}"],
+                                        textposition="top center", name=lbl
+                                    ))
+                            for yr in range(dh.min().year, pd.to_datetime(df_fc[-1]).year + 2):
+                                fig.add_vline(
+                                    x=pd.Timestamp(f"{yr}-01-01").timestamp() * 1000,
+                                    line_dash="dot", line_color="lightgray", line_width=1,
+                                    annotation_text=str(yr), annotation_position="top"
+                                )
+                            fig.update_layout(title=f"{t} \u2014 Price Targets", xaxis_title="Date",
+                                              yaxis_title="Price ($)", height=560, template="stockpro")
+                            st.plotly_chart(fig, width="stretch")
+                            c1, c2, c3, c4 = st.columns(4)
+                            c1.metric("Current", f"${r['current']:.2f}")
+                            c2.metric("+30d", f"${r.get('p30') or 0:.2f}", delta=f"{r.get('chg30') or 0:+.1f}%")
+                            c3.metric("+180d", f"${r.get('p180') or 0:.2f}", delta=f"{r.get('chg180') or 0:+.1f}%")
+                            c4.metric("+1yr", f"${r.get('p365') or 0:.2f}", delta=f"{r.get('chg365') or 0:+.1f}%")
 
     except Exception as e:
         st.error(f"Price Targets error: {e}")
@@ -1659,139 +1771,140 @@ with tab_buysignal:
         if not run_buysignal:
             st.info("Enable **Run Buy Signals** above.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL, QUIVER_QUANT_URL)
+            with tab_timer("Buy Signals"):
+                record_resource_urls(YAHOO_FINANCE_URL, QUIVER_QUANT_URL)
 
-            sent_map = {}
-            try:
-                sn = get_news_all(tuple(selected))
-                if not sn.empty:
-                    sent_map = dict(zip(sn["Ticker"], sn["Avg Sentiment"].fillna(0.0), strict=False))
-            except Exception:
-                pass
-            cong_map = {}
-            try:
-                pres = get_congress_pressure(tuple(selected), 90, get_congress_runtime_key())
-                if not pres.empty:
-                    cong_map = {
-                        row["Ticker"]: (int(row["Buys"]), int(row["Sells"]))
-                        for _, row in pres.iterrows()
-                    }
-            except Exception:
-                pass
-
-            sumrows, allsig = [], {}
-            _bs_prog = st.progress(0)
-            _bs_status = st.empty()
-            for i, t in enumerate(selected):
-                _bs_prog.progress((i + 1) / len(selected))
-                _bs_status.caption(f"⏳ Buy signals: {i + 1} / {len(selected)} — {t}")
-                if i > 0:
-                    time.sleep(0.4 + random.uniform(0, 0.3))
+                sent_map = {}
                 try:
-                    az, bm, _ = get_buy_signal(t)
-                    if az is None:
-                        continue
-                    buys, sells = cong_map.get(t, (0, 0))
-                    sent = sent_map.get(t, 0.0)
+                    sn = get_news_all(tuple(selected))
+                    if not sn.empty:
+                        sent_map = dict(zip(sn["Ticker"], sn["Avg Sentiment"].fillna(0.0), strict=False))
+                except Exception:
+                    pass
+                cong_map = {}
+                try:
+                    pres = get_congress_pressure(tuple(selected), 90, get_congress_runtime_key())
+                    if not pres.empty:
+                        cong_map = {
+                            row["Ticker"]: (int(row["Buys"]), int(row["Sells"]))
+                            for _, row in pres.iterrows()
+                        }
+                except Exception:
+                    pass
+
+                sumrows, allsig = [], {}
+                _bs_prog = st.progress(0)
+                _bs_status = st.empty()
+                for i, t in enumerate(selected):
+                    _bs_prog.progress((i + 1) / len(selected))
+                    _bs_status.caption(f"⏳ Buy signals: {i + 1} / {len(selected)} — {t}")
+                    if i > 0:
+                        time.sleep(0.4 + random.uniform(0, 0.3))
                     try:
-                        p30 = (prophet_multi_horizon(t) or {}).get("p30")
-                    except Exception:
-                        p30 = None
-                    sig = az.today_signal(p30=p30, sentiment_score=sent,
-                                           congress_buys=buys, congress_sells=sells)
-                    allsig[t] = (sig, az)
-                    sp = int(sig["composite_score"] * 100)
-                    sumrows.append({
-                        "Ticker": t, "Current ($)": sig["current_price"],
-                        "Today Score": f"{sp}/100",
-                        "Recommendation": sig["recommendation"],
-                        "Best Month": f"{bm['best_month_name']} ({bm['best_vs_avg']:+.1f}%)",
-                        "Worst Month": f"{bm['worst_month_name']} ({bm['worst_vs_avg']:+.1f}%)",
-                    })
-                except Exception as ex:
-                    st.warning(f"{t}: {ex}")
-            _bs_prog.empty()
-            _bs_status.caption(f"✅ Buy signals: {len(selected)} / {len(selected)}")
+                        az, bm, _ = get_buy_signal(t)
+                        if az is None:
+                            continue
+                        buys, sells = cong_map.get(t, (0, 0))
+                        sent = sent_map.get(t, 0.0)
+                        try:
+                            p30 = (prophet_multi_horizon(t) or {}).get("p30")
+                        except Exception:
+                            p30 = None
+                        sig = az.today_signal(p30=p30, sentiment_score=sent,
+                                               congress_buys=buys, congress_sells=sells)
+                        allsig[t] = (sig, az)
+                        sp = int(sig["composite_score"] * 100)
+                        sumrows.append({
+                            "Ticker": t, "Current ($)": sig["current_price"],
+                            "Today Score": f"{sp}/100",
+                            "Recommendation": sig["recommendation"],
+                            "Best Month": f"{bm['best_month_name']} ({bm['best_vs_avg']:+.1f}%)",
+                            "Worst Month": f"{bm['worst_month_name']} ({bm['worst_vs_avg']:+.1f}%)",
+                        })
+                    except Exception as ex:
+                        st.warning(f"{t}: {ex}")
+                _bs_prog.empty()
+                _bs_status.caption(f"✅ Buy signals: {len(selected)} / {len(selected)}")
 
-            if sumrows:
-                def _rec(v):
-                    return {
-                        "STRONG BUY": "background-color:#c6efce;color:#276221;font-weight:bold",
-                        "BUY": "background-color:#d5e8d4;color:#276221",
-                        "HOLD / WATCH": "background-color:#fff2cc;color:#7d6608",
-                        "WAIT": "background-color:#fce4ec;color:#9c0006",
-                        "AVOID TODAY": "background-color:#ffc7ce;color:#9c0006;font-weight:bold",
-                    }.get(v, "")
+                if sumrows:
+                    def _rec(v):
+                        return {
+                            "STRONG BUY": "background-color:#c6efce;color:#276221;font-weight:bold",
+                            "BUY": "background-color:#d5e8d4;color:#276221",
+                            "HOLD / WATCH": "background-color:#fff2cc;color:#7d6608",
+                            "WAIT": "background-color:#fce4ec;color:#9c0006",
+                            "AVOID TODAY": "background-color:#ffc7ce;color:#9c0006;font-weight:bold",
+                        }.get(v, "")
 
-                st.dataframe(
-                    pd.DataFrame(sumrows)[["Ticker","Current ($)","Today Score","Recommendation","Best Month","Worst Month"]].style.map(
-                        _rec, subset=["Recommendation"]
-                    ),
-                    width="stretch", hide_index=True,
-                )
+                    st.dataframe(
+                        pd.DataFrame(sumrows)[["Ticker","Current ($)","Today Score","Recommendation","Best Month","Worst Month"]].style.map(
+                            _rec, subset=["Recommendation"]
+                        ),
+                        width="stretch", hide_index=True,
+                    )
 
-                st.subheader("Signal Breakdown by Stock")
-                for t, (sig, _az) in allsig.items():
-                    sp = int(sig["composite_score"] * 100)
-                    bc = C_UP if sp >= 70 else C_FLAT if sp >= 45 else C_DOWN
-                    with st.expander(f"{t}  |  {sp}/100  |  {sig['recommendation']}  |  ${sig['current_price']:.2f}"):
-                        st.markdown(
-                            f'<div style="background:#eee;border-radius:8px;height:30px;width:100%;margin-bottom:10px">'
-                            f'<div style="background:{bc};border-radius:8px;height:30px;width:{sp}%;'
-                            f'display:flex;align-items:center;justify-content:center;color:white;font-weight:bold">'
-                            f'{sp}/100 \u2014 {sig["recommendation"]}</div></div>',
-                            unsafe_allow_html=True
-                        )
-                        srows = []
-                        for sname, score in sig["scores"].items():
-                            srows.append({
-                                "Signal": sname,
-                                "Score": f"{score:.2f}",
-                                "Weight": f"{int(sig['weights'][sname]*100)}%",
-                                "Stars": "\u2605" * max(0, round(score * 5)),
-                                "Detail": sig["notes"][sname],
-                            })
-
-                        def _sc(v):
-                            try:
-                                v2 = float(v)
-                                if v2 >= 0.7: return "background-color:#c6efce;color:#276221"
-                                if v2 >= 0.5: return "background-color:#fff2cc;color:#7d6608"
-                                return "background-color:#fce4ec;color:#9c0006"
-                            except Exception:
-                                return ""
-
-                        st.dataframe(
-                            pd.DataFrame(srows).style.map(_sc, subset=["Score"]),
-                            width="stretch", hide_index=True,
-                        )
-                        _, _, prof = get_buy_signal(t)
-                        if not prof.empty:
-                            st.markdown("**Monthly Seasonal Profile** (lower = historically cheaper)")
-                            cm = pd.Timestamp.now().month
-                            cmn = MONTH_NAMES[cm]
-                            cols_s = [
-                                C_UP if r == 1 else C_UP if r <= 3
-                                else C_FLAT if r <= 9 else C_DOWN
-                                for r in prof["rank"]
-                            ]
-                            fg = go.Figure(go.Bar(
-                                x=prof["month_name"], y=prof["vs_avg_%"],
-                                marker_color=cols_s,
-                                text=[f"{v:+.1f}%" for v in prof["vs_avg_%"]],
-                                textposition="outside"
-                            ))
-                            fg.add_shape(type="line", x0=cmn, x1=cmn, y0=0, y1=1, yref="paper",
-                                         line={"dash": "dash", "color": C_REF, "width": 2})
-                            fg.add_annotation(x=cmn, y=1.05, yref="paper", text="Today",
-                                               showarrow=False, font={"color": C_REF, "size": 11})
-                            fg.update_layout(
-                                title=f"{t} \u2014 Seasonal Profile",
-                                xaxis_title="Month", yaxis_title="% vs Avg",
-                                height=280, template="stockpro",
-                                yaxis={"ticksuffix": "%"}
+                    st.subheader("Signal Breakdown by Stock")
+                    for t, (sig, _az) in allsig.items():
+                        sp = int(sig["composite_score"] * 100)
+                        bc = C_UP if sp >= 70 else C_FLAT if sp >= 45 else C_DOWN
+                        with st.expander(f"{t}  |  {sp}/100  |  {sig['recommendation']}  |  ${sig['current_price']:.2f}"):
+                            st.markdown(
+                                f'<div style="background:#eee;border-radius:8px;height:30px;width:100%;margin-bottom:10px">'
+                                f'<div style="background:{bc};border-radius:8px;height:30px;width:{sp}%;'
+                                f'display:flex;align-items:center;justify-content:center;color:white;font-weight:bold">'
+                                f'{sp}/100 \u2014 {sig["recommendation"]}</div></div>',
+                                unsafe_allow_html=True
                             )
-                            st.plotly_chart(fg, width="stretch")
+                            srows = []
+                            for sname, score in sig["scores"].items():
+                                srows.append({
+                                    "Signal": sname,
+                                    "Score": f"{score:.2f}",
+                                    "Weight": f"{int(sig['weights'][sname]*100)}%",
+                                    "Stars": "\u2605" * max(0, round(score * 5)),
+                                    "Detail": sig["notes"][sname],
+                                })
+
+                            def _sc(v):
+                                try:
+                                    v2 = float(v)
+                                    if v2 >= 0.7: return "background-color:#c6efce;color:#276221"
+                                    if v2 >= 0.5: return "background-color:#fff2cc;color:#7d6608"
+                                    return "background-color:#fce4ec;color:#9c0006"
+                                except Exception:
+                                    return ""
+
+                            st.dataframe(
+                                pd.DataFrame(srows).style.map(_sc, subset=["Score"]),
+                                width="stretch", hide_index=True,
+                            )
+                            _, _, prof = get_buy_signal(t)
+                            if not prof.empty:
+                                st.markdown("**Monthly Seasonal Profile** (lower = historically cheaper)")
+                                cm = pd.Timestamp.now().month
+                                cmn = MONTH_NAMES[cm]
+                                cols_s = [
+                                    C_UP if r == 1 else C_UP if r <= 3
+                                    else C_FLAT if r <= 9 else C_DOWN
+                                    for r in prof["rank"]
+                                ]
+                                fg = go.Figure(go.Bar(
+                                    x=prof["month_name"], y=prof["vs_avg_%"],
+                                    marker_color=cols_s,
+                                    text=[f"{v:+.1f}%" for v in prof["vs_avg_%"]],
+                                    textposition="outside"
+                                ))
+                                fg.add_shape(type="line", x0=cmn, x1=cmn, y0=0, y1=1, yref="paper",
+                                             line={"dash": "dash", "color": C_REF, "width": 2})
+                                fg.add_annotation(x=cmn, y=1.05, yref="paper", text="Today",
+                                                   showarrow=False, font={"color": C_REF, "size": 11})
+                                fg.update_layout(
+                                    title=f"{t} \u2014 Seasonal Profile",
+                                    xaxis_title="Month", yaxis_title="% vs Avg",
+                                    height=280, template="stockpro",
+                                    yaxis={"ticksuffix": "%"}
+                                )
+                                st.plotly_chart(fg, width="stretch")
 
     except Exception as e:
         st.error(f"Buy Signals error: {e}")
@@ -1807,138 +1920,139 @@ with tab_history:
         if not run_history:
             st.info("Enable **Run Price History** above.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL)
-            from prediction.candle_behavior import analyze_candle_behavior
+            with tab_timer("Price History"):
+                record_resource_urls(YAHOO_FINANCE_URL)
+                from prediction.candle_behavior import analyze_candle_behavior
 
-            run_auto_overlay = st.checkbox("Overlay Auto Best Forecast (runs ARIMA+Prophet per stock)", value=True, key="run_auto_overlay")
-            hmap = _par_progress(load_history, selected, period, n=12, label="price history")
-            auto_map = _par_progress(get_auto_best_forecast, selected, 30, bt_cutoff, True, n=12, label="auto forecasts") if run_auto_overlay else {}
+                run_auto_overlay = st.checkbox("Overlay Auto Best Forecast (runs ARIMA+Prophet per stock)", value=True, key="run_auto_overlay")
+                hmap = _par_progress(load_history, selected, period, n=12, label="price history")
+                auto_map = _par_progress(get_auto_best_forecast, selected, 30, bt_cutoff, True, n=12, label="auto forecasts") if run_auto_overlay else {}
 
-            st.markdown("**Normalised Return Comparison** (base = 100)")
-            fig_c = go.Figure()
-            for t in selected:
-                h = hmap.get(t, pd.DataFrame())
-                if not h.empty:
-                    norm = h["Close"] / h["Close"].iloc[0] * 100
-                    fig_c.add_trace(go.Scatter(x=h.index, y=norm, mode="lines", name=t))
-            fig_c.add_hline(y=100, line_dash="dot", line_color="gray", line_width=1)
-            fig_c.update_layout(xaxis_title="Date", yaxis_title="Index",
-                                 height=380, template="stockpro")
-            st.plotly_chart(fig_c, width="stretch")
+                st.markdown("**Normalised Return Comparison** (base = 100)")
+                fig_c = go.Figure()
+                for t in selected:
+                    h = hmap.get(t, pd.DataFrame())
+                    if not h.empty:
+                        norm = h["Close"] / h["Close"].iloc[0] * 100
+                        fig_c.add_trace(go.Scatter(x=h.index, y=norm, mode="lines", name=t))
+                fig_c.add_hline(y=100, line_dash="dot", line_color="gray", line_width=1)
+                fig_c.update_layout(xaxis_title="Date", yaxis_title="Index",
+                                     height=380, template="stockpro")
+                st.plotly_chart(fig_c, width="stretch")
 
-            st.markdown("---")
-            if run_auto_overlay:
-                st.caption("Dashed line = Auto Best 30-day forecast chosen from recent backtest accuracy.")
-            cols2 = st.columns(2)
-            for i, t in enumerate(selected):
-                h = hmap.get(t, pd.DataFrame())
-                if h.empty:
-                    continue
-                cur = float(h["Close"].iloc[-1])
-                pct = (cur - float(h["Close"].iloc[0])) / float(h["Close"].iloc[0]) * 100
-                auto = auto_map.get(t, {})
-                behavior = analyze_candle_behavior(h)
-                bias_color = {
-                    "bullish": "seagreen",
-                    "bearish": "crimson",
-                }.get(behavior["bias"], "darkorange")
-                confidence_pct = int(round(float(behavior["confidence"]) * 100))
-                fig = go.Figure()
-                fig.add_trace(go.Candlestick(
-                    x=h.index,
-                    open=h["Open"],
-                    high=h["High"],
-                    low=h["Low"],
-                    close=h["Close"],
-                    name="Candles",
-                    increasing_line_color="seagreen",
-                    decreasing_line_color="crimson",
-                ))
-                fig.add_trace(go.Bar(
-                    x=h.index, y=h["Volume"], name="Volume", yaxis="y2",
-                    marker_color="rgba(200,200,200,0.3)", showlegend=False
-                ))
-
-                title = f"{t} | {behavior['prediction']} | {pct:+.1f}%"
-                if auto and isinstance(auto.get("forecast"), pd.Series) and not auto["forecast"].empty:
-                    fc = auto["forecast"]
-                    lo = auto.get("forecast_lower")
-                    hi = auto.get("forecast_upper")
-                    model_name = auto.get("model", "Auto Best")
-                    forecast_color = "darkorange" if model_name == "Prophet" else "firebrick"
-                    band_color = "rgba(255,165,0,0.12)" if model_name == "Prophet" else "rgba(220,50,50,0.10)"
-                    if isinstance(lo, pd.Series) and isinstance(hi, pd.Series) and not lo.empty and not hi.empty:
-                        fig.add_trace(go.Scatter(
-                            x=list(fc.index) + list(fc.index[::-1]),
-                            y=list(hi.values) + list(lo.values[::-1]),
-                            fill="toself", fillcolor=band_color,
-                            line={"color": "rgba(0,0,0,0)"}, name="Auto Best CI"
-                        ))
-                    fig.add_trace(go.Scatter(
-                        x=fc.index, y=fc.values, name=f"Auto Best ({model_name})",
-                        mode="lines+markers",
-                        line={"color": forecast_color, "dash": "dash", "width": 2}
+                st.markdown("---")
+                if run_auto_overlay:
+                    st.caption("Dashed line = Auto Best 30-day forecast chosen from recent backtest accuracy.")
+                cols2 = st.columns(2)
+                for i, t in enumerate(selected):
+                    h = hmap.get(t, pd.DataFrame())
+                    if h.empty:
+                        continue
+                    cur = float(h["Close"].iloc[-1])
+                    pct = (cur - float(h["Close"].iloc[0])) / float(h["Close"].iloc[0]) * 100
+                    auto = auto_map.get(t, {})
+                    behavior = analyze_candle_behavior(h)
+                    bias_color = {
+                        "bullish": "seagreen",
+                        "bearish": "crimson",
+                    }.get(behavior["bias"], "darkorange")
+                    confidence_pct = int(round(float(behavior["confidence"]) * 100))
+                    fig = go.Figure()
+                    fig.add_trace(go.Candlestick(
+                        x=h.index,
+                        open=h["Open"],
+                        high=h["High"],
+                        low=h["Low"],
+                        close=h["Close"],
+                        name="Candles",
+                        increasing_line_color="seagreen",
+                        decreasing_line_color="crimson",
                     ))
-                    day30 = float(fc.iloc[-1])
-                    day30_pct = (day30 - cur) / cur * 100 if cur else None
-                    mape = auto.get("metrics", {}).get("MAPE (%)")
-                    title += f" | {model_name}"
-                    if isinstance(mape, (int, float)):
-                        title += f" MAPE {mape:.1f}%"
-                    if isinstance(day30_pct, (int, float)):
-                        title += f" | Day-30 {day30_pct:+.1f}%"
+                    fig.add_trace(go.Bar(
+                        x=h.index, y=h["Volume"], name="Volume", yaxis="y2",
+                        marker_color="rgba(200,200,200,0.3)", showlegend=False
+                    ))
 
-                if behavior.get("breakout_level") is not None:
-                    fig.add_hline(
-                        y=float(behavior["breakout_level"]),
-                        line_dash="dot",
-                        line_color="rgba(46, 204, 113, 0.65)",
-                        annotation_text="Breakout Level",
-                        annotation_position="top left",
+                    title = f"{t} | {behavior['prediction']} | {pct:+.1f}%"
+                    if auto and isinstance(auto.get("forecast"), pd.Series) and not auto["forecast"].empty:
+                        fc = auto["forecast"]
+                        lo = auto.get("forecast_lower")
+                        hi = auto.get("forecast_upper")
+                        model_name = auto.get("model", "Auto Best")
+                        forecast_color = "darkorange" if model_name == "Prophet" else "firebrick"
+                        band_color = "rgba(255,165,0,0.12)" if model_name == "Prophet" else "rgba(220,50,50,0.10)"
+                        if isinstance(lo, pd.Series) and isinstance(hi, pd.Series) and not lo.empty and not hi.empty:
+                            fig.add_trace(go.Scatter(
+                                x=list(fc.index) + list(fc.index[::-1]),
+                                y=list(hi.values) + list(lo.values[::-1]),
+                                fill="toself", fillcolor=band_color,
+                                line={"color": "rgba(0,0,0,0)"}, name="Auto Best CI"
+                            ))
+                        fig.add_trace(go.Scatter(
+                            x=fc.index, y=fc.values, name=f"Auto Best ({model_name})",
+                            mode="lines+markers",
+                            line={"color": forecast_color, "dash": "dash", "width": 2}
+                        ))
+                        day30 = float(fc.iloc[-1])
+                        day30_pct = (day30 - cur) / cur * 100 if cur else None
+                        mape = auto.get("metrics", {}).get("MAPE (%)")
+                        title += f" | {model_name}"
+                        if isinstance(mape, (int, float)):
+                            title += f" MAPE {mape:.1f}%"
+                        if isinstance(day30_pct, (int, float)):
+                            title += f" | Day-30 {day30_pct:+.1f}%"
+
+                    if behavior.get("breakout_level") is not None:
+                        fig.add_hline(
+                            y=float(behavior["breakout_level"]),
+                            line_dash="dot",
+                            line_color="rgba(46, 204, 113, 0.65)",
+                            annotation_text="Breakout Level",
+                            annotation_position="top left",
+                        )
+                    if behavior.get("breakdown_level") is not None:
+                        fig.add_hline(
+                            y=float(behavior["breakdown_level"]),
+                            line_dash="dot",
+                            line_color="rgba(231, 76, 60, 0.65)",
+                            annotation_text="Support Level",
+                            annotation_position="bottom left",
+                        )
+
+                    fig.add_annotation(
+                        xref="paper", yref="paper",
+                        x=1.01, y=0.98,
+                        xanchor="left", yanchor="top",
+                        showarrow=False,
+                        align="left",
+                        bordercolor=bias_color,
+                        borderwidth=1,
+                        borderpad=6,
+                        bgcolor="rgba(255,255,255,0.94)",
+                        font={"color": bias_color, "size": 12},
+                        text=(
+                            f"<b>Candle Prediction</b><br>{behavior['prediction']}"
+                            f"<br>Bias: {behavior['bias'].title()}"
+                            f"<br>Confidence: {confidence_pct}%"
+                        ),
                     )
-                if behavior.get("breakdown_level") is not None:
-                    fig.add_hline(
-                        y=float(behavior["breakdown_level"]),
-                        line_dash="dot",
-                        line_color="rgba(231, 76, 60, 0.65)",
-                        annotation_text="Support Level",
-                        annotation_position="bottom left",
+
+                    fig.update_layout(
+                        title=title,
+                        yaxis2={"overlaying": "y", "side": "right", "showgrid": False},
+                        height=380,
+                        template="stockpro",
+                        legend={"x": 1.01, "y": 0.72, "xanchor": "left", "yanchor": "top"},
+                        margin={"r": 190},
+                        xaxis_rangeslider_visible=False,
                     )
-
-                fig.add_annotation(
-                    xref="paper", yref="paper",
-                    x=1.01, y=0.98,
-                    xanchor="left", yanchor="top",
-                    showarrow=False,
-                    align="left",
-                    bordercolor=bias_color,
-                    borderwidth=1,
-                    borderpad=6,
-                    bgcolor="rgba(255,255,255,0.94)",
-                    font={"color": bias_color, "size": 12},
-                    text=(
-                        f"<b>Candle Prediction</b><br>{behavior['prediction']}"
-                        f"<br>Bias: {behavior['bias'].title()}"
-                        f"<br>Confidence: {confidence_pct}%"
-                    ),
-                )
-
-                fig.update_layout(
-                    title=title,
-                    yaxis2={"overlaying": "y", "side": "right", "showgrid": False},
-                    height=380,
-                    template="stockpro",
-                    legend={"x": 1.01, "y": 0.72, "xanchor": "left", "yanchor": "top"},
-                    margin={"r": 190},
-                    xaxis_rangeslider_visible=False,
-                )
-                cols2[i % 2].plotly_chart(fig, width="stretch")
-                m1, m2, m3, m4 = cols2[i % 2].columns(4)
-                m1.metric("Current", f"${cur:.2f}")
-                m2.metric("Period Return", f"{pct:+.1f}%")
-                m3.metric("Candle Behavior", behavior["prediction"])
-                m4.metric("Confidence", f"{confidence_pct}%")
-                cols2[i % 2].caption(behavior["summary"])
+                    cols2[i % 2].plotly_chart(fig, width="stretch")
+                    m1, m2, m3, m4 = cols2[i % 2].columns(4)
+                    m1.metric("Current", f"${cur:.2f}")
+                    m2.metric("Period Return", f"{pct:+.1f}%")
+                    m3.metric("Candle Behavior", behavior["prediction"])
+                    m4.metric("Confidence", f"{confidence_pct}%")
+                    cols2[i % 2].caption(behavior["summary"])
 
     except Exception as e:
         st.error(f"Price History error: {e}")
@@ -1953,119 +2067,120 @@ with tab_prophet:
         if not run_prophet:
             st.info("Enable **Prophet 12-Month** in the sidebar.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL)
-            try:
-                from prediction.prophet_utils import (
-                    prepare_prophet_training_series,
-                    run_prophet_forecast,
-                    summarize_prophet_outlook,
-                )
-            except ImportError:
-                st.error("Run: pip install prophet")
-                st.stop()
-
-            from prediction.candle_behavior import analyze_candle_behavior as _acb_prophet
-
-            _proph_prog = st.progress(0)
-            _proph_status = st.empty()
-            for _pi, t in enumerate(selected):
-                _proph_prog.progress((_pi + 1) / len(selected))
-                _proph_status.caption(f"⏳ Prophet forecasts: {_pi + 1} / {len(selected)} — {t}")
-                if _pi > 0:
-                    time.sleep(0.5 + random.uniform(0, 0.5))
-                h = load_history(t, "max")
-                if h.empty:
-                    st.warning(f"No data for {t}")
-                    continue
-                close = h["Close"].dropna()
-                close.index = close.index.tz_localize(None) if close.index.tz else close.index
-                training = prepare_prophet_training_series(close, max_years=5)
-                train_close = training["series"]
-                if train_close.empty:
-                    st.warning(f"No usable history for {t}")
-                    continue
-                prophet_result = run_prophet_forecast(train_close, periods=252, freq="B")
-                dfp = prophet_result["history_frame"]
-                fcf = prophet_result["forecast_future"].copy()
-                outlook = summarize_prophet_outlook(dfp, fcf)
-                behavior = _acb_prophet(h)
-                forecast_color = {
-                    "up": "seagreen",
-                    "down": "crimson",
-                }.get(outlook["forecast_direction"], "darkorange")
-
-                last_tr = dfp["ds"].iloc[-1]
-                cur = float(dfp["y"].iloc[-1])
-                ep = float(fcf["yhat"].iloc[-1])
-                chg = (ep - cur) / cur * 100
-
-                with st.expander(
-                    f"{t}  |  Current:${cur:.2f}  12mo:${ep:.2f}  ({chg:+.1f}%)",
-                    expanded=True
-                ):
-                    rec = dfp  # show full history from stock creation
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=rec["ds"], y=rec["y"], name="Historical",
-                                              mode="lines", line={"color": C_PRIMARY}))
-                    fig.add_trace(go.Scatter(
-                        x=list(fcf["ds"]) + list(fcf["ds"][::-1]),
-                        y=list(fcf["yhat_upper"]) + list(fcf["yhat_lower"][::-1]),
-                        fill="toself", fillcolor="rgba(255,165,0,0.15)",
-                        line={"color": "rgba(0,0,0,0)"}, name="95% CI"
-                    ))
-                    fig.add_trace(go.Scatter(x=fcf["ds"], y=fcf["yhat"], name="Forecast",
-                                              mode="lines", line={"color": forecast_color, "dash": "dot", "width": 2}))
-                    for yr in range(rec["ds"].min().year, fcf["ds"].max().year + 1):
-                        fig.add_vline(
-                            x=pd.Timestamp(f"{yr}-01-01").timestamp() * 1000,
-                            line_dash="dot", line_color="lightgray", line_width=1,
-                            annotation_text=str(yr), annotation_position="top"
-                        )
-                    # --- Chart Behavior annotation (right side, below legend) ---
-                    conf_pct = int(behavior["confidence"] * 100)
-                    bias_color = {"bullish": "seagreen", "bearish": "crimson", "neutral": "darkorange"}.get(behavior["bias"], "gray")
-                    bk_up = f"${behavior['breakout_level']:.2f}" if behavior.get("breakout_level") else "N/A"
-                    bk_dn = f"${behavior['breakdown_level']:.2f}" if behavior.get("breakdown_level") else "N/A"
-                    sr = f"{behavior['short_return_pct']:+.1f}%" if behavior.get("short_return_pct") is not None else "N/A"
-                    fig.add_annotation(
-                        xref="paper", yref="paper",
-                        x=1.01, y=0.78,
-                        xanchor="left", yanchor="top",
-                        showarrow=False,
-                        align="left",
-                        bordercolor=bias_color,
-                        borderwidth=1,
-                        borderpad=6,
-                        bgcolor="rgba(255,255,255,0.94)",
-                        font={"color": bias_color, "size": 11},
-                        text=(
-                            f"<b>Chart Behavior</b><br>"
-                            f"{behavior['prediction']}<br>"
-                            f"Bias: {behavior['bias'].title()}<br>"
-                            f"Confidence: {conf_pct}%<br>"
-                            f"5d Return: {sr}<br>"
-                            f"Breakout: {bk_up}<br>"
-                            f"Support: {bk_dn}"
-                        ),
+            with tab_timer("Prophet Forecast"):
+                record_resource_urls(YAHOO_FINANCE_URL)
+                try:
+                    from prediction.prophet_utils import (
+                        prepare_prophet_training_series,
+                        run_prophet_forecast,
+                        summarize_prophet_outlook,
                     )
+                except ImportError:
+                    st.error("Run: pip install prophet")
+                    st.stop()
 
-                    # Clip x-axis to actual data range so chart doesn't show empty future years
-                    fig.update_layout(title=f"{t} \u2014 Prophet 12-Month",
-                                      xaxis_title="Date", yaxis_title="Price ($)",
-                                      xaxis_range=[rec["ds"].min(), fcf["ds"].max() + pd.Timedelta(days=10)],
-                                      height=620, template="stockpro",
-                                      legend={"x": 1.01, "y": 1.0, "xanchor": "left", "yanchor": "top"},
-                                      margin={"r": 180})
-                    st.plotly_chart(fig, width="stretch")
+                from prediction.candle_behavior import analyze_candle_behavior as _acb_prophet
 
-                    c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("Current", f"${cur:.2f}")
-                    c2.metric("12mo Target", f"${ep:.2f}")
-                    c3.metric("Expected Return", f"{chg:+.1f}%", delta=f"{chg:+.1f}%")
-                    c4.metric("Trend Outlook", outlook["label"])
-                    st.caption(outlook["summary"])
-            _proph_prog.empty()
-            _proph_status.caption(f"✅ Prophet forecasts: {len(selected)} / {len(selected)}")
+                _proph_prog = st.progress(0)
+                _proph_status = st.empty()
+                for _pi, t in enumerate(selected):
+                    _proph_prog.progress((_pi + 1) / len(selected))
+                    _proph_status.caption(f"⏳ Prophet forecasts: {_pi + 1} / {len(selected)} — {t}")
+                    if _pi > 0:
+                        time.sleep(0.5 + random.uniform(0, 0.5))
+                    h = load_history(t, "max")
+                    if h.empty:
+                        st.warning(f"No data for {t}")
+                        continue
+                    close = h["Close"].dropna()
+                    close.index = close.index.tz_localize(None) if close.index.tz else close.index
+                    training = prepare_prophet_training_series(close, max_years=5)
+                    train_close = training["series"]
+                    if train_close.empty:
+                        st.warning(f"No usable history for {t}")
+                        continue
+                    prophet_result = run_prophet_forecast(train_close, periods=252, freq="B")
+                    dfp = prophet_result["history_frame"]
+                    fcf = prophet_result["forecast_future"].copy()
+                    outlook = summarize_prophet_outlook(dfp, fcf)
+                    behavior = _acb_prophet(h)
+                    forecast_color = {
+                        "up": "seagreen",
+                        "down": "crimson",
+                    }.get(outlook["forecast_direction"], "darkorange")
+
+                    last_tr = dfp["ds"].iloc[-1]
+                    cur = float(dfp["y"].iloc[-1])
+                    ep = float(fcf["yhat"].iloc[-1])
+                    chg = (ep - cur) / cur * 100
+
+                    with st.expander(
+                        f"{t}  |  Current:${cur:.2f}  12mo:${ep:.2f}  ({chg:+.1f}%)",
+                        expanded=True
+                    ):
+                        rec = dfp  # show full history from stock creation
+                        fig = go.Figure()
+                        fig.add_trace(go.Scatter(x=rec["ds"], y=rec["y"], name="Historical",
+                                                  mode="lines", line={"color": C_PRIMARY}))
+                        fig.add_trace(go.Scatter(
+                            x=list(fcf["ds"]) + list(fcf["ds"][::-1]),
+                            y=list(fcf["yhat_upper"]) + list(fcf["yhat_lower"][::-1]),
+                            fill="toself", fillcolor="rgba(255,165,0,0.15)",
+                            line={"color": "rgba(0,0,0,0)"}, name="95% CI"
+                        ))
+                        fig.add_trace(go.Scatter(x=fcf["ds"], y=fcf["yhat"], name="Forecast",
+                                                  mode="lines", line={"color": forecast_color, "dash": "dot", "width": 2}))
+                        for yr in range(rec["ds"].min().year, fcf["ds"].max().year + 1):
+                            fig.add_vline(
+                                x=pd.Timestamp(f"{yr}-01-01").timestamp() * 1000,
+                                line_dash="dot", line_color="lightgray", line_width=1,
+                                annotation_text=str(yr), annotation_position="top"
+                            )
+                        # --- Chart Behavior annotation (right side, below legend) ---
+                        conf_pct = int(behavior["confidence"] * 100)
+                        bias_color = {"bullish": "seagreen", "bearish": "crimson", "neutral": "darkorange"}.get(behavior["bias"], "gray")
+                        bk_up = f"${behavior['breakout_level']:.2f}" if behavior.get("breakout_level") else "N/A"
+                        bk_dn = f"${behavior['breakdown_level']:.2f}" if behavior.get("breakdown_level") else "N/A"
+                        sr = f"{behavior['short_return_pct']:+.1f}%" if behavior.get("short_return_pct") is not None else "N/A"
+                        fig.add_annotation(
+                            xref="paper", yref="paper",
+                            x=1.01, y=0.78,
+                            xanchor="left", yanchor="top",
+                            showarrow=False,
+                            align="left",
+                            bordercolor=bias_color,
+                            borderwidth=1,
+                            borderpad=6,
+                            bgcolor="rgba(255,255,255,0.94)",
+                            font={"color": bias_color, "size": 11},
+                            text=(
+                                f"<b>Chart Behavior</b><br>"
+                                f"{behavior['prediction']}<br>"
+                                f"Bias: {behavior['bias'].title()}<br>"
+                                f"Confidence: {conf_pct}%<br>"
+                                f"5d Return: {sr}<br>"
+                                f"Breakout: {bk_up}<br>"
+                                f"Support: {bk_dn}"
+                            ),
+                        )
+
+                        # Clip x-axis to actual data range so chart doesn't show empty future years
+                        fig.update_layout(title=f"{t} \u2014 Prophet 12-Month",
+                                          xaxis_title="Date", yaxis_title="Price ($)",
+                                          xaxis_range=[rec["ds"].min(), fcf["ds"].max() + pd.Timedelta(days=10)],
+                                          height=620, template="stockpro",
+                                          legend={"x": 1.01, "y": 1.0, "xanchor": "left", "yanchor": "top"},
+                                          margin={"r": 180})
+                        st.plotly_chart(fig, width="stretch")
+
+                        c1, c2, c3, c4 = st.columns(4)
+                        c1.metric("Current", f"${cur:.2f}")
+                        c2.metric("12mo Target", f"${ep:.2f}")
+                        c3.metric("Expected Return", f"{chg:+.1f}%", delta=f"{chg:+.1f}%")
+                        c4.metric("Trend Outlook", outlook["label"])
+                        st.caption(outlook["summary"])
+                _proph_prog.empty()
+                _proph_status.caption(f"✅ Prophet forecasts: {len(selected)} / {len(selected)}")
 
         # Sentiment-Enhanced Prophet
         st.markdown("---")
@@ -2073,65 +2188,66 @@ with tab_prophet:
         if not run_prophet_sentiment:
             st.info("Enable **Sentiment-Enhanced Prophet** in the sidebar.")
         else:
-            try:
-                from prediction.StockPredictorProphetSentiment import StockPredictorProphetSentiment
-            except ImportError:
-                st.error("Could not import StockPredictorProphetSentiment.")
-                st.stop()
+            with tab_timer("Sentiment Prophet"):
+                try:
+                    from prediction.StockPredictorProphetSentiment import StockPredictorProphetSentiment
+                except ImportError:
+                    st.error("Could not import StockPredictorProphetSentiment.")
+                    st.stop()
 
-            ps = StockPredictorProphetSentiment(forecast_days=30)
-            crows = []
-            _sp_prog = st.progress(0)
-            _sp_status = st.empty()
-            for _si, t in enumerate(selected):
-                _sp_prog.progress((_si + 1) / len(selected))
-                _sp_status.caption(f"⏳ Sentiment Prophet: {_si + 1} / {len(selected)} — {t}")
-                if _si > 0:
-                    time.sleep(0.5 + random.uniform(0, 0.5))
-                res = ps.forecast(t)
-                if not res:
-                    st.warning(f"Could not forecast {t}.")
-                    continue
-                mx = ps.compare_metrics(res)
-                crows.append(mx)
-                dh = pd.to_datetime(res["ds_history"])
-                yh = res["y_history"]
-                msk = dh >= (pd.Timestamp.now() - pd.Timedelta(days=90))
-                df_fc = pd.to_datetime(res["ds_forecast"])
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(x=dh[msk], y=yh[msk], name="Historical",
-                                          mode="lines", line={"color": C_PRIMARY}))
-                fig.add_trace(go.Scatter(x=df_fc, y=res["yhat_plain"], name="Plain",
-                                          mode="lines+markers", line={"color": "gray", "dash": "dot"}))
-                fig.add_trace(go.Scatter(x=df_fc, y=res["yhat_sentiment"], name="Sentiment-Adj",
-                                          mode="lines+markers", line={"color": "darkorange", "width": 2.5}))
-                fig.add_trace(go.Scatter(
-                    x=list(df_fc) + list(df_fc[::-1]),
-                    y=list(res["yhat_upper"]) + list(res["yhat_lower"][::-1]),
-                    fill="toself", fillcolor="rgba(255,165,0,0.12)",
-                    line={"color": "rgba(0,0,0,0)"}, name="CI"
-                ))
-                sd = "Bullish" if res["adjustment_pct"] > 0 else "Bearish" if res["adjustment_pct"] < 0 else "Neutral"
-                fig.update_layout(
-                    title=f"{t} | {sd} ({res['sentiment_score']:+.3f}) | Adj:{res['adjustment_pct']:+.1f}%",
-                    xaxis_title="Date", yaxis_title="Price ($)",
-                    height=400, template="stockpro"
-                )
-                st.plotly_chart(fig, width="stretch")
-                c1, c2, c3, c4, c5 = st.columns(5)
-                c1.metric("Current", f"${res['current_price']:.2f}")
-                c2.metric("Plain 30d", mx["Plain Prophet (30d)"])
-                c3.metric("Sentiment 30d", mx["Sentiment-Adjusted (30d)"])
-                c4.metric("Lift", mx["Sentiment Lift ($)"])
-                c5.metric("Adj", mx["Adjustment Applied"])
-                st.markdown("---")
-            _sp_prog.empty()
-            _sp_status.caption(f"✅ Sentiment Prophet: {len(selected)} / {len(selected)}")
-            if crows:
-                st.subheader("Summary")
-                cd = pd.DataFrame(crows)[["Ticker","Current Price","Plain Prophet (30d)",
-                                           "Sentiment-Adjusted (30d)","Sentiment Lift ($)","Adjustment Applied","Signal"]]
-                st.dataframe(cd, width="stretch", hide_index=True)
+                ps = StockPredictorProphetSentiment(forecast_days=30)
+                crows = []
+                _sp_prog = st.progress(0)
+                _sp_status = st.empty()
+                for _si, t in enumerate(selected):
+                    _sp_prog.progress((_si + 1) / len(selected))
+                    _sp_status.caption(f"⏳ Sentiment Prophet: {_si + 1} / {len(selected)} — {t}")
+                    if _si > 0:
+                        time.sleep(0.5 + random.uniform(0, 0.5))
+                    res = ps.forecast(t)
+                    if not res:
+                        st.warning(f"Could not forecast {t}.")
+                        continue
+                    mx = ps.compare_metrics(res)
+                    crows.append(mx)
+                    dh = pd.to_datetime(res["ds_history"])
+                    yh = res["y_history"]
+                    msk = dh >= (pd.Timestamp.now() - pd.Timedelta(days=90))
+                    df_fc = pd.to_datetime(res["ds_forecast"])
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(x=dh[msk], y=yh[msk], name="Historical",
+                                              mode="lines", line={"color": C_PRIMARY}))
+                    fig.add_trace(go.Scatter(x=df_fc, y=res["yhat_plain"], name="Plain",
+                                              mode="lines+markers", line={"color": "gray", "dash": "dot"}))
+                    fig.add_trace(go.Scatter(x=df_fc, y=res["yhat_sentiment"], name="Sentiment-Adj",
+                                              mode="lines+markers", line={"color": "darkorange", "width": 2.5}))
+                    fig.add_trace(go.Scatter(
+                        x=list(df_fc) + list(df_fc[::-1]),
+                        y=list(res["yhat_upper"]) + list(res["yhat_lower"][::-1]),
+                        fill="toself", fillcolor="rgba(255,165,0,0.12)",
+                        line={"color": "rgba(0,0,0,0)"}, name="CI"
+                    ))
+                    sd = "Bullish" if res["adjustment_pct"] > 0 else "Bearish" if res["adjustment_pct"] < 0 else "Neutral"
+                    fig.update_layout(
+                        title=f"{t} | {sd} ({res['sentiment_score']:+.3f}) | Adj:{res['adjustment_pct']:+.1f}%",
+                        xaxis_title="Date", yaxis_title="Price ($)",
+                        height=400, template="stockpro"
+                    )
+                    st.plotly_chart(fig, width="stretch")
+                    c1, c2, c3, c4, c5 = st.columns(5)
+                    c1.metric("Current", f"${res['current_price']:.2f}")
+                    c2.metric("Plain 30d", mx["Plain Prophet (30d)"])
+                    c3.metric("Sentiment 30d", mx["Sentiment-Adjusted (30d)"])
+                    c4.metric("Lift", mx["Sentiment Lift ($)"])
+                    c5.metric("Adj", mx["Adjustment Applied"])
+                    st.markdown("---")
+                _sp_prog.empty()
+                _sp_status.caption(f"✅ Sentiment Prophet: {len(selected)} / {len(selected)}")
+                if crows:
+                    st.subheader("Summary")
+                    cd = pd.DataFrame(crows)[["Ticker","Current Price","Plain Prophet (30d)",
+                                               "Sentiment-Adjusted (30d)","Sentiment Lift ($)","Adjustment Applied","Signal"]]
+                    st.dataframe(cd, width="stretch", hide_index=True)
 
     except Exception as e:
         st.error(f"Prophet tab error: {e}")
@@ -2147,62 +2263,63 @@ with tab_arima:
         if not run_arima:
             st.info("Enable **ARIMA 30-Day** in the sidebar.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL)
-            arows = []
-            _ar_prog = st.progress(0)
-            _ar_status = st.empty()
-            for i, t in enumerate(selected):
-                _ar_prog.progress((i + 1) / len(selected))
-                _ar_status.caption(f"⏳ ARIMA forecasts: {i + 1} / {len(selected)} — {t}")
-                if i > 0:
-                    time.sleep(0.5 + random.uniform(0, 0.5))
-                fc, lo, hi = get_arima_cached(t)
-                if fc is None:
-                    st.warning(f"Could not forecast {t}. Not enough data or model failed to converge.")
-                    continue
-                h = load_history(t, "1y")
-                if h.empty:
-                    continue
-                cur = float(h["Close"].iloc[-1])
-                d30 = float(fc.iloc[-1])
-                pct = (d30 - cur) / cur * 100
-                arows.append({
-                    "Ticker": t, "Current ($)": round(cur, 2),
-                    "Day-1": round(float(fc.iloc[0]), 2),
-                    "Day-30": round(d30, 2),
-                    "Change (%)": round(pct, 2),
-                    "90% CI Low": round(float(lo.iloc[-1]), 2) if lo is not None else None,
-                    "90% CI High": round(float(hi.iloc[-1]), 2) if hi is not None else None,
-                })
-                with st.expander(f"{t}  |  Current:${cur:.2f}  Day-30:${d30:.2f}  ({pct:+.1f}%)"):
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=h.index, y=h["Close"], name="Historical",
-                                              mode="lines", line={"color": C_PRIMARY}))
-                    if lo is not None and hi is not None:
-                        fig.add_trace(go.Scatter(
-                            x=list(fc.index) + list(fc.index[::-1]),
-                            y=list(hi.values) + list(lo.values[::-1]),
-                            fill="toself", fillcolor="rgba(220,50,50,0.1)",
-                            line={"color": "rgba(0,0,0,0)"}, name="90% CI"
-                        ))
-                    fig.add_trace(go.Scatter(x=fc.index, y=fc.values, name="ARIMA Forecast",
-                                              mode="lines+markers",
-                                              line={"color": "firebrick", "dash": "dash", "width": 2}))
-                    fig.update_layout(title=f"{t} \u2014 ARIMA 30-Day",
-                                      xaxis_title="Date", yaxis_title="Price ($)",
-                                      height=380, template="stockpro")
-                    st.plotly_chart(fig, width="stretch")
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric("Current", f"${cur:.2f}")
-                    c2.metric("Day-30", f"${d30:.2f}", delta=f"{pct:+.1f}%")
-                    c3.metric("90% CI", f"${float(lo.iloc[-1]):.2f}\u2013${float(hi.iloc[-1]):.2f}" if lo is not None else "N/A")
-            _ar_prog.empty()
-            _ar_status.caption(f"✅ ARIMA forecasts: {len(selected)} / {len(selected)}")
-            if arows:
-                st.subheader("ARIMA Summary")
-                ad = pd.DataFrame(arows)
-                st.dataframe(ad.style.map(_clr_pct, subset=["Change (%)"]),
-                              width="stretch", hide_index=True)
+            with tab_timer("ARIMA Forecast"):
+                record_resource_urls(YAHOO_FINANCE_URL)
+                arows = []
+                _ar_prog = st.progress(0)
+                _ar_status = st.empty()
+                for i, t in enumerate(selected):
+                    _ar_prog.progress((i + 1) / len(selected))
+                    _ar_status.caption(f"⏳ ARIMA forecasts: {i + 1} / {len(selected)} — {t}")
+                    if i > 0:
+                        time.sleep(0.5 + random.uniform(0, 0.5))
+                    fc, lo, hi = get_arima_cached(t)
+                    if fc is None:
+                        st.warning(f"Could not forecast {t}. Not enough data or model failed to converge.")
+                        continue
+                    h = load_history(t, "1y")
+                    if h.empty:
+                        continue
+                    cur = float(h["Close"].iloc[-1])
+                    d30 = float(fc.iloc[-1])
+                    pct = (d30 - cur) / cur * 100
+                    arows.append({
+                        "Ticker": t, "Current ($)": round(cur, 2),
+                        "Day-1": round(float(fc.iloc[0]), 2),
+                        "Day-30": round(d30, 2),
+                        "Change (%)": round(pct, 2),
+                        "90% CI Low": round(float(lo.iloc[-1]), 2) if lo is not None else None,
+                        "90% CI High": round(float(hi.iloc[-1]), 2) if hi is not None else None,
+                    })
+                    with st.expander(f"{t}  |  Current:${cur:.2f}  Day-30:${d30:.2f}  ({pct:+.1f}%)"):
+                        fig = go.Figure()
+                        fig.add_trace(go.Scatter(x=h.index, y=h["Close"], name="Historical",
+                                                  mode="lines", line={"color": C_PRIMARY}))
+                        if lo is not None and hi is not None:
+                            fig.add_trace(go.Scatter(
+                                x=list(fc.index) + list(fc.index[::-1]),
+                                y=list(hi.values) + list(lo.values[::-1]),
+                                fill="toself", fillcolor="rgba(220,50,50,0.1)",
+                                line={"color": "rgba(0,0,0,0)"}, name="90% CI"
+                            ))
+                        fig.add_trace(go.Scatter(x=fc.index, y=fc.values, name="ARIMA Forecast",
+                                                  mode="lines+markers",
+                                                  line={"color": "firebrick", "dash": "dash", "width": 2}))
+                        fig.update_layout(title=f"{t} \u2014 ARIMA 30-Day",
+                                          xaxis_title="Date", yaxis_title="Price ($)",
+                                          height=380, template="stockpro")
+                        st.plotly_chart(fig, width="stretch")
+                        c1, c2, c3 = st.columns(3)
+                        c1.metric("Current", f"${cur:.2f}")
+                        c2.metric("Day-30", f"${d30:.2f}", delta=f"{pct:+.1f}%")
+                        c3.metric("90% CI", f"${float(lo.iloc[-1]):.2f}\u2013${float(hi.iloc[-1]):.2f}" if lo is not None else "N/A")
+                _ar_prog.empty()
+                _ar_status.caption(f"✅ ARIMA forecasts: {len(selected)} / {len(selected)}")
+                if arows:
+                    st.subheader("ARIMA Summary")
+                    ad = pd.DataFrame(arows)
+                    st.dataframe(ad.style.map(_clr_pct, subset=["Change (%)"]),
+                                  width="stretch", hide_index=True)
 
     except Exception as e:
         st.error(f"ARIMA error: {e}")
@@ -2221,121 +2338,122 @@ with tab_master:
         if not run_master:
             st.info("Enable **🧠 Master Predictor (ML)** in the sidebar.")
         else:
-            import plotly.graph_objects as go
-            record_resource_urls(YAHOO_FINANCE_URL)
-            mrows = []
-            _mp_prog = st.progress(0)
-            _mp_status = st.empty()
-            for i, t in enumerate(selected):
-                _mp_prog.progress((i + 1) / len(selected))
-                _mp_status.caption(f"⏳ Master Predictions: {i + 1} / {len(selected)} — {t}")
-                if i > 0:
-                    time.sleep(0.5 + random.uniform(0, 0.5))
-                res = get_master_prediction(t, days=master_days)
-                if res.get("status") != "success":
-                    st.warning(f"{t}: {res.get('status', 'error')} — {res.get('error', '')}")
-                    continue
+            with tab_timer("Master Predictor"):
+                import plotly.graph_objects as go
+                record_resource_urls(YAHOO_FINANCE_URL)
+                mrows = []
+                _mp_prog = st.progress(0)
+                _mp_status = st.empty()
+                for i, t in enumerate(selected):
+                    _mp_prog.progress((i + 1) / len(selected))
+                    _mp_status.caption(f"⏳ Master Predictions: {i + 1} / {len(selected)} — {t}")
+                    if i > 0:
+                        time.sleep(0.5 + random.uniform(0, 0.5))
+                    res = get_master_prediction(t, days=master_days)
+                    if res.get("status") != "success":
+                        st.warning(f"{t}: {res.get('status', 'error')} — {res.get('error', '')}")
+                        continue
 
-                direction = res.get("final_direction", res["predicted_direction"])
-                model_direction = res.get("model_direction", res["predicted_direction"])
-                conf = res["direction_confidence"]
-                cur = res["current_price"]
-                target = res["final_target"]
-                ret_pct = res["final_return_pct"]
-                cv_acc = res["direction_cv_accuracy"]
-                fund_score = res["fundamental_score"]
-                agreement = res["agreement"]
+                    direction = res.get("final_direction", res["predicted_direction"])
+                    model_direction = res.get("model_direction", res["predicted_direction"])
+                    conf = res["direction_confidence"]
+                    cur = res["current_price"]
+                    target = res["final_target"]
+                    ret_pct = res["final_return_pct"]
+                    cv_acc = res["direction_cv_accuracy"]
+                    fund_score = res["fundamental_score"]
+                    agreement = res["agreement"]
 
-                dir_color = "🟢" if direction == "UP" else "🔴"
-                dir_emoji = "▲" if direction == "UP" else "▼"
+                    dir_color = "🟢" if direction == "UP" else "🔴"
+                    dir_emoji = "▲" if direction == "UP" else "▼"
 
-                mrows.append({
-                    "Ticker": t, "Direction": f"{dir_color} {direction}",
-                    "Confidence": f"{conf:.1f}%",
-                    "Target": f"${target:.2f}",
-                    "Return": f"{ret_pct:+.1f}%",
-                    "CV Accuracy": f"{cv_acc:.1f}%",
-                    "Fund Score": f"{fund_score}/100",
-                    "Agreement": agreement,
-                    "ret_val": ret_pct,
-                })
+                    mrows.append({
+                        "Ticker": t, "Direction": f"{dir_color} {direction}",
+                        "Confidence": f"{conf:.1f}%",
+                        "Target": f"${target:.2f}",
+                        "Return": f"{ret_pct:+.1f}%",
+                        "CV Accuracy": f"{cv_acc:.1f}%",
+                        "Fund Score": f"{fund_score}/100",
+                        "Agreement": agreement,
+                        "ret_val": ret_pct,
+                    })
 
-                with st.expander(f"{dir_color} {t} — {direction} {dir_emoji}{abs(ret_pct):.1f}% | Conf: {conf:.1f}%", expanded=(i < 3)):
-                    # Metrics row
-                    c1, c2, c3, c4, c5 = st.columns(5)
-                    c1.metric("Current", f"${cur:.2f}")
-                    c2.metric(f"{master_days}d Target", f"${target:.2f}", delta=f"{ret_pct:+.1f}%")
-                    c3.metric("Direction Conf.", f"{conf:.1f}%")
-                    c4.metric("CV Accuracy", f"{cv_acc:.1f}%")
-                    c5.metric("Fund. Score", f"{fund_score}/100")
+                    with st.expander(f"{dir_color} {t} — {direction} {dir_emoji}{abs(ret_pct):.1f}% | Conf: {conf:.1f}%", expanded=(i < 3)):
+                        # Metrics row
+                        c1, c2, c3, c4, c5 = st.columns(5)
+                        c1.metric("Current", f"${cur:.2f}")
+                        c2.metric(f"{master_days}d Target", f"${target:.2f}", delta=f"{ret_pct:+.1f}%")
+                        c3.metric("Direction Conf.", f"{conf:.1f}%")
+                        c4.metric("CV Accuracy", f"{cv_acc:.1f}%")
+                        c5.metric("Fund. Score", f"{fund_score}/100")
 
-                    # Chart
-                    fc_vals = res.get("forecast_values")
-                    fc_lo = res.get("forecast_lower")
-                    fc_hi = res.get("forecast_upper")
-                    if fc_vals is not None and len(fc_vals) > 0:
-                        import pandas as pd
-                        fc_dates = pd.bdate_range(start=pd.Timestamp.now(), periods=len(fc_vals))
-                        fig = go.Figure()
-                        fig.add_hline(y=cur, line_dash="dot", line_color="gray",
-                                      annotation_text=f"Current ${cur:.2f}")
-                        if fc_lo is not None and fc_hi is not None:
+                        # Chart
+                        fc_vals = res.get("forecast_values")
+                        fc_lo = res.get("forecast_lower")
+                        fc_hi = res.get("forecast_upper")
+                        if fc_vals is not None and len(fc_vals) > 0:
+                            import pandas as pd
+                            fc_dates = pd.bdate_range(start=pd.Timestamp.now(), periods=len(fc_vals))
+                            fig = go.Figure()
+                            fig.add_hline(y=cur, line_dash="dot", line_color="gray",
+                                          annotation_text=f"Current ${cur:.2f}")
+                            if fc_lo is not None and fc_hi is not None:
+                                fig.add_trace(go.Scatter(
+                                    x=list(fc_dates) + list(fc_dates[::-1]),
+                                    y=list(fc_hi) + list(fc_lo[::-1]),
+                                    fill="toself", fillcolor="rgba(100,149,237,0.15)",
+                                    line={"width": 0}, name="90% CI", showlegend=True
+                                ))
+                            fc_color = "seagreen" if direction == "UP" else "firebrick"
                             fig.add_trace(go.Scatter(
-                                x=list(fc_dates) + list(fc_dates[::-1]),
-                                y=list(fc_hi) + list(fc_lo[::-1]),
-                                fill="toself", fillcolor="rgba(100,149,237,0.15)",
-                                line={"width": 0}, name="90% CI", showlegend=True
+                                x=fc_dates, y=fc_vals, name="Forecast",
+                                mode="lines+markers", line={"color": fc_color, "width": 2.5}
                             ))
-                        fc_color = "seagreen" if direction == "UP" else "firebrick"
-                        fig.add_trace(go.Scatter(
-                            x=fc_dates, y=fc_vals, name="Forecast",
-                            mode="lines+markers", line={"color": fc_color, "width": 2.5}
-                        ))
-                        fig.update_layout(
-                            title=f"{t} — Master Predictor {master_days}-Day Forecast",
-                            xaxis_title="Date", yaxis_title="Price ($)",
-                            height=380, template="stockpro"
+                            fig.update_layout(
+                                title=f"{t} — Master Predictor {master_days}-Day Forecast",
+                                xaxis_title="Date", yaxis_title="Price ($)",
+                                height=380, template="stockpro"
+                            )
+                            st.plotly_chart(fig, width="stretch")
+
+                        # Direction details
+                        st.markdown(
+                            f"**ML view:** {model_direction} | ⬆ UP {res['prob_up']}% | "
+                            f"⬇ DOWN {res['prob_down']}% | Agreement: **{agreement}**"
                         )
-                        st.plotly_chart(fig, width="stretch")
 
-                    # Direction details
-                    st.markdown(
-                        f"**ML view:** {model_direction} | ⬆ UP {res['prob_up']}% | "
-                        f"⬇ DOWN {res['prob_down']}% | Agreement: **{agreement}**"
+                        if model_direction != direction:
+                            st.caption(f"Final displayed direction follows the ensemble forecast, while the ML classifier leaned {model_direction}.")
+
+                        # Top features
+                        top_feats = res.get("top_features", [])
+                        if top_feats:
+                            st.markdown("**Top Predictive Features:**")
+                            feat_df = pd.DataFrame(top_feats, columns=["Feature", "Importance"])
+                            feat_df["Importance"] = feat_df["Importance"].apply(lambda x: f"{x:.4f}")
+                            st.dataframe(feat_df, width="stretch", hide_index=True)
+
+                        # Fundamentals summary
+                        fund = res.get("fundamentals", {})
+                        if fund:
+                            st.markdown("**Key Fundamentals:**")
+                            fc1, fc2, fc3, fc4 = st.columns(4)
+                            fc1.metric("P/E", f"{fund.get('PE_trailing', 'N/A'):.1f}" if isinstance(fund.get('PE_trailing'), (int, float)) and fund.get('PE_trailing') == fund.get('PE_trailing') else "N/A")
+                            fc2.metric("ROE", f"{fund.get('ROE', 0)*100:.1f}%" if isinstance(fund.get('ROE'), (int, float)) and fund.get('ROE') == fund.get('ROE') else "N/A")
+                            fc3.metric("Debt/Equity", f"{fund.get('Debt_Equity', 'N/A'):.0f}" if isinstance(fund.get('Debt_Equity'), (int, float)) and fund.get('Debt_Equity') == fund.get('Debt_Equity') else "N/A")
+                            fc4.metric("Piotroski F", f"{fund.get('Piotroski_F', 'N/A'):.0f}" if isinstance(fund.get('Piotroski_F'), (int, float)) else "N/A")
+
+                        st.markdown("---")
+                _mp_prog.empty()
+                _mp_status.caption(f"✅ Master Predictions: {len(selected)} / {len(selected)}")
+                if mrows:
+                    st.subheader("Master Predictor Summary")
+                    md = pd.DataFrame(mrows)
+                    display_cols = ["Ticker", "Direction", "Confidence", "Target", "Return", "CV Accuracy", "Fund Score", "Agreement"]
+                    st.dataframe(
+                        md[display_cols + ["ret_val"]].style.map(_clr_pct, subset=["ret_val"]),
+                        width="stretch", hide_index=True
                     )
-
-                    if model_direction != direction:
-                        st.caption(f"Final displayed direction follows the ensemble forecast, while the ML classifier leaned {model_direction}.")
-
-                    # Top features
-                    top_feats = res.get("top_features", [])
-                    if top_feats:
-                        st.markdown("**Top Predictive Features:**")
-                        feat_df = pd.DataFrame(top_feats, columns=["Feature", "Importance"])
-                        feat_df["Importance"] = feat_df["Importance"].apply(lambda x: f"{x:.4f}")
-                        st.dataframe(feat_df, width="stretch", hide_index=True)
-
-                    # Fundamentals summary
-                    fund = res.get("fundamentals", {})
-                    if fund:
-                        st.markdown("**Key Fundamentals:**")
-                        fc1, fc2, fc3, fc4 = st.columns(4)
-                        fc1.metric("P/E", f"{fund.get('PE_trailing', 'N/A'):.1f}" if isinstance(fund.get('PE_trailing'), (int, float)) and fund.get('PE_trailing') == fund.get('PE_trailing') else "N/A")
-                        fc2.metric("ROE", f"{fund.get('ROE', 0)*100:.1f}%" if isinstance(fund.get('ROE'), (int, float)) and fund.get('ROE') == fund.get('ROE') else "N/A")
-                        fc3.metric("Debt/Equity", f"{fund.get('Debt_Equity', 'N/A'):.0f}" if isinstance(fund.get('Debt_Equity'), (int, float)) and fund.get('Debt_Equity') == fund.get('Debt_Equity') else "N/A")
-                        fc4.metric("Piotroski F", f"{fund.get('Piotroski_F', 'N/A'):.0f}" if isinstance(fund.get('Piotroski_F'), (int, float)) else "N/A")
-
-                    st.markdown("---")
-            _mp_prog.empty()
-            _mp_status.caption(f"✅ Master Predictions: {len(selected)} / {len(selected)}")
-            if mrows:
-                st.subheader("Master Predictor Summary")
-                md = pd.DataFrame(mrows)
-                display_cols = ["Ticker", "Direction", "Confidence", "Target", "Return", "CV Accuracy", "Fund Score", "Agreement"]
-                st.dataframe(
-                    md[display_cols + ["ret_val"]].style.map(_clr_pct, subset=["ret_val"]),
-                    width="stretch", hide_index=True
-                )
 
     except Exception as e:
         st.error(f"Master Predictor error: {e}")
@@ -2355,147 +2473,148 @@ with tab_backtest:
         if not run_backtest:
             st.info("Enable **Run Backtest** in the sidebar.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL)
-            try:
-                from prediction.Backtester import StockBacktester
-            except ImportError:
-                st.error("Could not import Backtester.")
-                st.stop()
-
-            mk = bt_model.lower()
-            bt_obj = StockBacktester(tickers=selected, cutoff_days_ago=bt_cutoff, forecast_days=30)
-            res = []
-            _bt_prog = st.progress(0)
-            _bt_status = st.empty()
-            for i, t in enumerate(selected):
-                _bt_prog.progress((i + 1) / len(selected))
-                _bt_status.caption(f"⏳ Backtesting: {i + 1} / {len(selected)} — {t}")
-                if mk == "auto best":
-                    r = bt_obj.backtest_best(t)
-                    if r:
-                        res.append(r)
-                if mk in ("arima", "both"):
-                    r = bt_obj.backtest_arima(t)
-                    if r:
-                        res.append(r)
-                if mk in ("prophet", "both"):
-                    r = bt_obj.backtest_prophet(t)
-                    if r:
-                        res.append(r)
-            _bt_prog.empty()
-            _bt_status.caption(f"✅ Backtest: {len(selected)} / {len(selected)}")
-
-            if not res:
-                st.error("No results. Ensure stocks have enough history (at least ~65 trading days).")
-            else:
-                sdf = bt_obj.summary_table(res)
-
-                def _mp(v):
-                    if not isinstance(v, (int, float)): return ""
-                    if v < 5: return "background-color:#c6efce;color:#276221"
-                    if v < 10: return "background-color:#ffeb9c;color:#9c5700"
-                    return "background-color:#ffc7ce;color:#9c0006"
-
-                def _da(v):
-                    if not isinstance(v, (int, float)): return ""
-                    if v >= 60: return "background-color:#c6efce;color:#276221"
-                    if v >= 50: return "background-color:#ffeb9c;color:#9c5700"
-                    return "background-color:#ffc7ce;color:#9c0006"
-
-                st.subheader("Accuracy Summary")
-                if mk == "auto best":
-                    st.caption("Auto Best selects the lowest-backtest-error model per ticker using MAPE, then RMSE, then directional accuracy.")
-                st.dataframe(
-                    sdf.style.map(_mp, subset=["MAPE (%)"]).map(_da, subset=["Directional Accuracy (%)"]),
-                    width="stretch", hide_index=True
-                )
-                if mk == "both":
-                    best_df = bt_obj.best_model_table(res)
-                    if not best_df.empty:
-                        st.subheader("Best Model Per Ticker")
-                        st.caption("Recommended using lowest MAPE, then RMSE, then higher directional accuracy.")
-                        st.dataframe(
-                            best_df.style.map(_mp, subset=["MAPE (%)"]).map(_da, subset=["Directional Accuracy (%)"]),
-                            width="stretch", hide_index=True
-                        )
-                if "MAPE (%)" in sdf.columns and len(sdf) > 1:
-                    cb, cw = st.columns(2)
-                    b = sdf.loc[sdf["MAPE (%)"].idxmin()]
-                    w = sdf.loc[sdf["MAPE (%)"].idxmax()]
-                    cb.success(f"Best: **{b['Ticker']}** ({b['Model']}) MAPE {b['MAPE (%)']:.1f}%")
-                    cw.error(f"Worst: **{w['Ticker']}** ({w['Model']}) MAPE {w['MAPE (%)']:.1f}%")
-
-                st.subheader("Model + News Combined Signal")
+            with tab_timer("Backtest"):
+                record_resource_urls(YAHOO_FINANCE_URL)
                 try:
-                    sn2 = get_news_all(tuple(selected))
-                    sm2 = {} if sn2.empty else dict(zip(sn2["Ticker"], sn2["Avg Sentiment"].fillna(0), strict=False))
-                    sigrows = []
-                    signal_results = bt_obj.best_results_by_ticker(res) if mk == "both" else res
-                    for r2 in signal_results:
+                    from prediction.Backtester import StockBacktester
+                except ImportError:
+                    st.error("Could not import Backtester.")
+                    st.stop()
+
+                mk = bt_model.lower()
+                bt_obj = StockBacktester(tickers=selected, cutoff_days_ago=bt_cutoff, forecast_days=30)
+                res = []
+                _bt_prog = st.progress(0)
+                _bt_status = st.empty()
+                for i, t in enumerate(selected):
+                    _bt_prog.progress((i + 1) / len(selected))
+                    _bt_status.caption(f"⏳ Backtesting: {i + 1} / {len(selected)} — {t}")
+                    if mk == "auto best":
+                        r = bt_obj.backtest_best(t)
+                        if r:
+                            res.append(r)
+                    if mk in ("arima", "both"):
+                        r = bt_obj.backtest_arima(t)
+                        if r:
+                            res.append(r)
+                    if mk in ("prophet", "both"):
+                        r = bt_obj.backtest_prophet(t)
+                        if r:
+                            res.append(r)
+                _bt_prog.empty()
+                _bt_status.caption(f"✅ Backtest: {len(selected)} / {len(selected)}")
+
+                if not res:
+                    st.error("No results. Ensure stocks have enough history (at least ~65 trading days).")
+                else:
+                    sdf = bt_obj.summary_table(res)
+
+                    def _mp(v):
+                        if not isinstance(v, (int, float)): return ""
+                        if v < 5: return "background-color:#c6efce;color:#276221"
+                        if v < 10: return "background-color:#ffeb9c;color:#9c5700"
+                        return "background-color:#ffc7ce;color:#9c0006"
+
+                    def _da(v):
+                        if not isinstance(v, (int, float)): return ""
+                        if v >= 60: return "background-color:#c6efce;color:#276221"
+                        if v >= 50: return "background-color:#ffeb9c;color:#9c5700"
+                        return "background-color:#ffc7ce;color:#9c0006"
+
+                    st.subheader("Accuracy Summary")
+                    if mk == "auto best":
+                        st.caption("Auto Best selects the lowest-backtest-error model per ticker using MAPE, then RMSE, then directional accuracy.")
+                    st.dataframe(
+                        sdf.style.map(_mp, subset=["MAPE (%)"]).map(_da, subset=["Directional Accuracy (%)"]),
+                        width="stretch", hide_index=True
+                    )
+                    if mk == "both":
+                        best_df = bt_obj.best_model_table(res)
+                        if not best_df.empty:
+                            st.subheader("Best Model Per Ticker")
+                            st.caption("Recommended using lowest MAPE, then RMSE, then higher directional accuracy.")
+                            st.dataframe(
+                                best_df.style.map(_mp, subset=["MAPE (%)"]).map(_da, subset=["Directional Accuracy (%)"]),
+                                width="stretch", hide_index=True
+                            )
+                    if "MAPE (%)" in sdf.columns and len(sdf) > 1:
+                        cb, cw = st.columns(2)
+                        b = sdf.loc[sdf["MAPE (%)"].idxmin()]
+                        w = sdf.loc[sdf["MAPE (%)"].idxmax()]
+                        cb.success(f"Best: **{b['Ticker']}** ({b['Model']}) MAPE {b['MAPE (%)']:.1f}%")
+                        cw.error(f"Worst: **{w['Ticker']}** ({w['Model']}) MAPE {w['MAPE (%)']:.1f}%")
+
+                    st.subheader("Model + News Combined Signal")
+                    try:
+                        sn2 = get_news_all(tuple(selected))
+                        sm2 = {} if sn2.empty else dict(zip(sn2["Ticker"], sn2["Avg Sentiment"].fillna(0), strict=False))
+                        sigrows = []
+                        signal_results = bt_obj.best_results_by_ticker(res) if mk == "both" else res
+                        for r2 in signal_results:
+                            tk = r2["ticker"]
+                            sg = bt_obj.sentiment_signal(r2, sm2.get(tk, 0.0))
+                            if sg:
+                                sg["Ticker"] = tk
+                                sigrows.append(sg)
+                        if sigrows:
+                            sgdf = pd.DataFrame(sigrows)[["Ticker","Model Direction","News Sentiment","Combined Signal","Confidence"]]
+
+                            def _sg(v):
+                                return {
+                                    "STRONG BUY": "background-color:#c6efce;color:#276221;font-weight:bold",
+                                    "BUY": "background-color:#d5e8d4;color:#276221",
+                                    "HOLD": "background-color:#fff2cc;color:#7d6608",
+                                    "SELL": "background-color:#f8cecc;color:#9c0006",
+                                    "STRONG SELL": "background-color:#ffc7ce;color:#9c0006;font-weight:bold",
+                                }.get(v, "")
+
+                            st.dataframe(
+                                sgdf.style.map(_sg, subset=["Combined Signal"]),
+                                width="stretch", hide_index=True
+                            )
+                    except Exception as ex:
+                        st.warning(f"Signal error: {ex}")
+
+                    st.subheader("Forecast vs Actual Charts")
+                    for r2 in res:
                         tk = r2["ticker"]
-                        sg = bt_obj.sentiment_signal(r2, sm2.get(tk, 0.0))
-                        if sg:
-                            sg["Ticker"] = tk
-                            sigrows.append(sg)
-                    if sigrows:
-                        sgdf = pd.DataFrame(sigrows)[["Ticker","Model Direction","News Sentiment","Combined Signal","Confidence"]]
-
-                        def _sg(v):
-                            return {
-                                "STRONG BUY": "background-color:#c6efce;color:#276221;font-weight:bold",
-                                "BUY": "background-color:#d5e8d4;color:#276221",
-                                "HOLD": "background-color:#fff2cc;color:#7d6608",
-                                "SELL": "background-color:#f8cecc;color:#9c0006",
-                                "STRONG SELL": "background-color:#ffc7ce;color:#9c0006;font-weight:bold",
-                            }.get(v, "")
-
-                        st.dataframe(
-                            sgdf.style.map(_sg, subset=["Combined Signal"]),
-                            width="stretch", hide_index=True
-                        )
-                except Exception as ex:
-                    st.warning(f"Signal error: {ex}")
-
-                st.subheader("Forecast vs Actual Charts")
-                for r2 in res:
-                    tk = r2["ticker"]
-                    mx = r2.get("metrics", {})
-                    mape_s = f"{mx.get('MAPE (%)','N/A')}%"
-                    da_s = f"{mx.get('Directional Accuracy (%)','N/A')}%"
-                    with st.expander(f"{tk} \u2014 {r2['model']}  |  MAPE:{mape_s}  |  DirAcc:{da_s}"):
-                        fig = go.Figure()
-                        tr = r2["train"].tail(60)
-                        fig.add_trace(go.Scatter(x=tr.index, y=tr.values, name="Train (60d)",
-                                                  mode="lines", line={"color": C_PRIMARY}))
-                        fig.add_trace(go.Scatter(x=r2["actual"].index, y=r2["actual"].values,
-                                                  name="Actual", mode="lines",
-                                                  line={"color": "green", "width": 2}))
-                        fig.add_trace(go.Scatter(x=r2["forecast"].index, y=r2["forecast"].values,
-                                                  name=r2["model"], mode="lines+markers",
-                                                  line={"color": "firebrick", "dash": "dash"}))
-                        if r2["model"] == "Prophet" and "forecast_lower" in r2:
-                            lo2, hi2 = r2["forecast_lower"], r2["forecast_upper"]
-                            fig.add_trace(go.Scatter(
-                                x=list(hi2.index) + list(lo2.index[::-1]),
-                                y=list(hi2.values) + list(lo2.values[::-1]),
-                                fill="toself", fillcolor="rgba(255,0,0,0.08)",
-                                line={"color": "rgba(0,0,0,0)"}, name="CI"
-                            ))
-                        fig.add_vline(
-                            x=r2["cutoff"].timestamp() * 1000,
-                            line_dash="dot", line_color="gray",
-                            annotation_text="Cutoff", annotation_position="top left"
-                        )
-                        fig.update_layout(
-                            title=f"{tk} Backtest",
-                            xaxis_title="Date", yaxis_title="Price ($)",
-                            height=360, template="stockpro"
-                        )
-                        st.plotly_chart(fig, width="stretch")
-                        if mx:
-                            mc = st.columns(len(mx))
-                            for col, (k, v) in zip(mc, mx.items(), strict=False):
-                                col.metric(k, v)
+                        mx = r2.get("metrics", {})
+                        mape_s = f"{mx.get('MAPE (%)','N/A')}%"
+                        da_s = f"{mx.get('Directional Accuracy (%)','N/A')}%"
+                        with st.expander(f"{tk} \u2014 {r2['model']}  |  MAPE:{mape_s}  |  DirAcc:{da_s}"):
+                            fig = go.Figure()
+                            tr = r2["train"].tail(60)
+                            fig.add_trace(go.Scatter(x=tr.index, y=tr.values, name="Train (60d)",
+                                                      mode="lines", line={"color": C_PRIMARY}))
+                            fig.add_trace(go.Scatter(x=r2["actual"].index, y=r2["actual"].values,
+                                                      name="Actual", mode="lines",
+                                                      line={"color": "green", "width": 2}))
+                            fig.add_trace(go.Scatter(x=r2["forecast"].index, y=r2["forecast"].values,
+                                                      name=r2["model"], mode="lines+markers",
+                                                      line={"color": "firebrick", "dash": "dash"}))
+                            if r2["model"] == "Prophet" and "forecast_lower" in r2:
+                                lo2, hi2 = r2["forecast_lower"], r2["forecast_upper"]
+                                fig.add_trace(go.Scatter(
+                                    x=list(hi2.index) + list(lo2.index[::-1]),
+                                    y=list(hi2.values) + list(lo2.values[::-1]),
+                                    fill="toself", fillcolor="rgba(255,0,0,0.08)",
+                                    line={"color": "rgba(0,0,0,0)"}, name="CI"
+                                ))
+                            fig.add_vline(
+                                x=r2["cutoff"].timestamp() * 1000,
+                                line_dash="dot", line_color="gray",
+                                annotation_text="Cutoff", annotation_position="top left"
+                            )
+                            fig.update_layout(
+                                title=f"{tk} Backtest",
+                                xaxis_title="Date", yaxis_title="Price ($)",
+                                height=360, template="stockpro"
+                            )
+                            st.plotly_chart(fig, width="stretch")
+                            if mx:
+                                mc = st.columns(len(mx))
+                                for col, (k, v) in zip(mc, mx.items(), strict=False):
+                                    col.metric(k, v)
 
     except Exception as e:
         st.error(f"Backtest error: {e}")
@@ -2512,53 +2631,54 @@ with tab_news:
         if not run_news:
             st.info("Enable **Run News & Sentiment** above.")
         else:
-            record_resource_urls(YAHOO_FINANCE_URL)
+            with tab_timer("News & Sentiment"):
+                record_resource_urls(YAHOO_FINANCE_URL)
 
-            sn3 = get_news_all(tuple(selected))
-            news_details = _par_progress(get_news_ticker, selected, label="news sentiment")
-            record_resource_urls_from_frames(list(news_details.values()))
+                sn3 = get_news_all(tuple(selected))
+                news_details = _par_progress(get_news_ticker, selected, label="news sentiment")
+                record_resource_urls_from_frames(list(news_details.values()))
 
-            if not sn3.empty:
-                def _ns(v):
-                    if v == "Bullish": return "background-color:#c6efce;color:#276221"
-                    if v == "Bearish": return "background-color:#ffc7ce;color:#9c0006"
-                    return "background-color:#ffeb9c;color:#9c5700"
+                if not sn3.empty:
+                    def _ns(v):
+                        if v == "Bullish": return "background-color:#c6efce;color:#276221"
+                        if v == "Bearish": return "background-color:#ffc7ce;color:#9c0006"
+                        return "background-color:#ffeb9c;color:#9c5700"
 
-                st.dataframe(sn3.style.map(_ns, subset=["Signal"]),
-                              width="stretch", hide_index=True)
-                fig_s2 = go.Figure(go.Bar(
-                    x=sn3["Ticker"],
-                    y=sn3["Avg Sentiment"],
-                    marker_color=[
-                        C_UP if v >= 0.05 else C_DOWN if v <= -0.05 else C_FLAT
-                        for v in sn3["Avg Sentiment"].fillna(0)
-                    ],
-                    text=sn3["Signal"], textposition="outside"
-                ))
-                fig_s2.add_hline(y=0.05, line_dash="dash", line_color="green", annotation_text="Bullish")
-                fig_s2.add_hline(y=-0.05, line_dash="dash", line_color="red", annotation_text="Bearish")
-                fig_s2.update_layout(title="Avg Sentiment by Stock",
-                                      yaxis={"range": [-1, 1]}, height=320, template="stockpro")
-                st.plotly_chart(fig_s2, width="stretch")
+                    st.dataframe(sn3.style.map(_ns, subset=["Signal"]),
+                                  width="stretch", hide_index=True)
+                    fig_s2 = go.Figure(go.Bar(
+                        x=sn3["Ticker"],
+                        y=sn3["Avg Sentiment"],
+                        marker_color=[
+                            C_UP if v >= 0.05 else C_DOWN if v <= -0.05 else C_FLAT
+                            for v in sn3["Avg Sentiment"].fillna(0)
+                        ],
+                        text=sn3["Signal"], textposition="outside"
+                    ))
+                    fig_s2.add_hline(y=0.05, line_dash="dash", line_color="green", annotation_text="Bullish")
+                    fig_s2.add_hline(y=-0.05, line_dash="dash", line_color="red", annotation_text="Bearish")
+                    fig_s2.update_layout(title="Avg Sentiment by Stock",
+                                          yaxis={"range": [-1, 1]}, height=320, template="stockpro")
+                    st.plotly_chart(fig_s2, width="stretch")
 
-            st.subheader("Individual News")
-            for t in selected:
-                with st.expander(f"{t}"):
-                    dn = news_details.get(t, pd.DataFrame())
-                    if dn.empty:
-                        st.warning("No news found.")
-                        continue
-                    avg = dn["sentiment"].mean()
-                    st.caption(f"Avg sentiment: {avg:+.3f}  |  {len(dn)} articles")
-                    for _, row in dn.iterrows():
-                        sc = row["sentiment"]
-                        bg = "\U0001f7e2" if sc >= 0.05 else "\U0001f534" if sc <= -0.05 else "\U0001f7e1"
-                        ds = row["date"].strftime("%b %d") if pd.notnull(row["date"]) else "?"
-                        url = row.get("url", "")
-                        if url:
-                            st.markdown(f"{bg} `{ds}` [{row['title']}]({url}) \u2014 **{sc:+.3f}**")
-                        else:
-                            st.markdown(f"{bg} `{ds}` {row['title']} \u2014 **{sc:+.3f}**")
+                st.subheader("Individual News")
+                for t in selected:
+                    with st.expander(f"{t}"):
+                        dn = news_details.get(t, pd.DataFrame())
+                        if dn.empty:
+                            st.warning("No news found.")
+                            continue
+                        avg = dn["sentiment"].mean()
+                        st.caption(f"Avg sentiment: {avg:+.3f}  |  {len(dn)} articles")
+                        for _, row in dn.iterrows():
+                            sc = row["sentiment"]
+                            bg = "\U0001f7e2" if sc >= 0.05 else "\U0001f534" if sc <= -0.05 else "\U0001f7e1"
+                            ds = row["date"].strftime("%b %d") if pd.notnull(row["date"]) else "?"
+                            url = row.get("url", "")
+                            if url:
+                                st.markdown(f"{bg} `{ds}` [{row['title']}]({url}) \u2014 **{sc:+.3f}**")
+                            else:
+                                st.markdown(f"{bg} `{ds}` {row['title']} \u2014 **{sc:+.3f}**")
 
     except Exception as e:
         st.error(f"News error: {e}")
@@ -2575,223 +2695,224 @@ with tab_congress:
         if not run_congress:
             st.info("Enable **Run Congress & Insider Trades** above. (Requires QUIVER_USERNAME / QUIVER_PASSWORD.)")
         else:
-            record_resource_urls(QUIVER_QUANT_URL)
+            with tab_timer("Congress & Insider"):
+                record_resource_urls(QUIVER_QUANT_URL)
 
-            db = st.slider("Last N days", 30, 365, 30, step=30, key="quiver_days")
-            since2 = pd.Timestamp.now() - pd.Timedelta(days=db)
+                db = st.slider("Last N days", 30, 365, 30, step=30, key="quiver_days")
+                since2 = pd.Timestamp.now() - pd.Timedelta(days=db)
 
-            congress_details = {}
-            congress_errors = []
-            quiver_runtime_key = get_congress_runtime_key()
-            _cg_prog = st.progress(0)
-            _cg_status = st.empty()
-            _cg_status.caption(f"⏳ Congress trades: 1 / {len(selected) + 1} — fetching pressure summary")
-            pres2, pressure_error = get_congress_pressure_result(tuple(selected), db, quiver_runtime_key)
-            _cg_prog.progress(1 / (len(selected) + 1))
-            if pressure_error:
-                congress_errors.append(pressure_error)
-            else:
-                for _ci, t in enumerate(selected):
-                    _cg_prog.progress((_ci + 2) / (len(selected) + 1))
-                    _cg_status.caption(f"⏳ Congress trades: {_ci + 2} / {len(selected) + 1} — {t}")
-                    df_cg, trade_error = get_congress_trades_result(t, quiver_runtime_key)
-                    congress_details[t] = df_cg
-                    if trade_error:
-                        congress_errors.append(trade_error)
-            _cg_prog.empty()
-            _cg_status.caption(f"✅ Congress trades: {len(selected) + 1} / {len(selected) + 1}")
-
-            congress_errors = list(dict.fromkeys(err for err in congress_errors if err))
-            if congress_errors:
-                st.error("\n\n".join(congress_errors))
-            elif not pres2.empty or any(not df.empty for df in congress_details.values()):
-                pass  # progress caption already shows completion
-            else:
-                st.warning("No congressional trade data was returned for the selected stocks.")
-
-            if not pres2.empty:
-                def _cq(v):
-                    if v == "BUY PRESSURE": return "background-color:#c6efce;color:#276221"
-                    if v == "SELL PRESSURE": return "background-color:#ffc7ce;color:#9c0006"
-                    return "background-color:#fff2cc;color:#7d6608"
-
-                if "Signal" in pres2.columns:
-                    st.dataframe(pres2.style.map(_cq, subset=["Signal"]),
-                                  width="stretch", hide_index=True)
+                congress_details = {}
+                congress_errors = []
+                quiver_runtime_key = get_congress_runtime_key()
+                _cg_prog = st.progress(0)
+                _cg_status = st.empty()
+                _cg_status.caption(f"⏳ Congress trades: 1 / {len(selected) + 1} — fetching pressure summary")
+                pres2, pressure_error = get_congress_pressure_result(tuple(selected), db, quiver_runtime_key)
+                _cg_prog.progress(1 / (len(selected) + 1))
+                if pressure_error:
+                    congress_errors.append(pressure_error)
                 else:
-                    st.dataframe(pres2, width="stretch", hide_index=True)
+                    for _ci, t in enumerate(selected):
+                        _cg_prog.progress((_ci + 2) / (len(selected) + 1))
+                        _cg_status.caption(f"⏳ Congress trades: {_ci + 2} / {len(selected) + 1} — {t}")
+                        df_cg, trade_error = get_congress_trades_result(t, quiver_runtime_key)
+                        congress_details[t] = df_cg
+                        if trade_error:
+                            congress_errors.append(trade_error)
+                _cg_prog.empty()
+                _cg_status.caption(f"✅ Congress trades: {len(selected) + 1} / {len(selected) + 1}")
 
-                fig_cg = go.Figure()
-                fig_cg.add_trace(go.Bar(name="Buys", x=pres2["Ticker"], y=pres2["Buys"], marker_color=C_UP))
-                fig_cg.add_trace(go.Bar(name="Sells", x=pres2["Ticker"], y=pres2["Sells"], marker_color=C_DOWN))
-                fig_cg.update_layout(
-                    barmode="group",
-                    title=f"Congressional Buys vs Sells (last {db}d)",
-                    height=320, template="stockpro"
-                )
-                st.plotly_chart(fig_cg, width="stretch")
+                congress_errors = list(dict.fromkeys(err for err in congress_errors if err))
+                if congress_errors:
+                    st.error("\n\n".join(congress_errors))
+                elif not pres2.empty or any(not df.empty for df in congress_details.values()):
+                    pass  # progress caption already shows completion
+                else:
+                    st.warning("No congressional trade data was returned for the selected stocks.")
 
-            st.subheader("Trade Details by Stock")
-            for t in selected:
-                df_cg = congress_details.get(t, pd.DataFrame())
-                if df_cg.empty:
-                    continue
-                rec = df_cg[df_cg["Trade Date"] >= since2]
-                b2 = (rec["Transaction"] == "Purchase").sum()
-                s2 = (rec["Transaction"] == "Sale").sum()
-                with st.expander(f"{t}  |  Buys:{b2}  Sells:{s2}  (last {db}d)"):
-                    if rec.empty:
-                        st.info("No trades in this period.")
+                if not pres2.empty:
+                    def _cq(v):
+                        if v == "BUY PRESSURE": return "background-color:#c6efce;color:#276221"
+                        if v == "SELL PRESSURE": return "background-color:#ffc7ce;color:#9c0006"
+                        return "background-color:#fff2cc;color:#7d6608"
+
+                    if "Signal" in pres2.columns:
+                        st.dataframe(pres2.style.map(_cq, subset=["Signal"]),
+                                      width="stretch", hide_index=True)
                     else:
-                        disp = rec[[
-                            "Transaction", "Amount Range", "Politician", "Party",
-                            "Chamber", "Trade Date", "Filed Date", "Description"
-                        ]].copy()
-                        disp["Trade Date"] = disp["Trade Date"].dt.strftime("%b %d, %Y")
-                        disp["Filed Date"] = disp["Filed Date"].dt.strftime("%b %d, %Y")
+                        st.dataframe(pres2, width="stretch", hide_index=True)
 
-                        def _ct(v):
-                            if v == "Purchase": return "background-color:#d5e8d4;color:#276221"
-                            if v == "Sale": return "background-color:#fce4ec;color:#9c0006"
-                            return ""
-
-                        def _cp(v):
-                            if v == "Democrat": return "color:#1a5eb8;font-weight:bold"
-                            if v == "Republican": return "color:#c0392b;font-weight:bold"
-                            return ""
-
-                        st.dataframe(
-                            disp.style.map(_ct, subset=["Transaction"]).map(_cp, subset=["Party"]),
-                            width="stretch", hide_index=True
-                        )
-
-            st.markdown("---")
-            st.subheader("Insider Trading")
-            st.caption("Live from QuiverQuant — insider purchase and sale filings for each selected stock. Cached 30min.")
-
-            insider_details = {}
-            insider_errors = []
-            _in_prog = st.progress(0)
-            _in_status = st.empty()
-            _in_status.caption(f"⏳ Insider trades: 1 / {len(selected) + 1} — fetching pressure summary")
-            insider_pres, insider_pressure_error = get_insider_pressure_result(tuple(selected), db, quiver_runtime_key)
-            _in_prog.progress(1 / (len(selected) + 1))
-            if insider_pressure_error:
-                insider_errors.append(insider_pressure_error)
-
-            for _ii, t in enumerate(selected):
-                _in_prog.progress((_ii + 2) / (len(selected) + 1))
-                _in_status.caption(f"⏳ Insider trades: {_ii + 2} / {len(selected) + 1} — {t}")
-                df_insider, trade_error = get_insider_trades_result(t, quiver_runtime_key)
-                insider_details[t] = df_insider
-                if trade_error:
-                    insider_errors.append(trade_error)
-            _in_prog.empty()
-            _in_status.caption(f"✅ Insider trades: {len(selected) + 1} / {len(selected) + 1}")
-
-            insider_errors = list(dict.fromkeys(err for err in insider_errors if err))
-            if insider_errors:
-                st.error("\n\n".join(insider_errors))
-            elif not insider_pres.empty or any(not df.empty for df in insider_details.values()):
-                pass  # progress caption already shows completion
-            else:
-                st.warning("No insider trade data was returned for the selected stocks.")
-
-            if not insider_pres.empty:
-                def _iq(v):
-                    if v == "BUY PRESSURE": return "background-color:#c6efce;color:#276221"
-                    if v == "SELL PRESSURE": return "background-color:#ffc7ce;color:#9c0006"
-                    return "background-color:#fff2cc;color:#7d6608"
-
-                insider_styler = insider_pres.style.map(_iq, subset=["Signal"])
-                insider_formats = {}
-                for col in ["Buy Shares", "Sell Shares", "Net Shares"]:
-                    if col in insider_pres.columns:
-                        insider_formats[col] = "{:,.0f}"
-                for col in ["Buy Value", "Sell Value", "Net Value"]:
-                    if col in insider_pres.columns:
-                        insider_formats[col] = "${:,.2f}"
-                if insider_formats:
-                    insider_styler = insider_styler.format(insider_formats)
-
-                if "Signal" in insider_pres.columns:
-                    st.dataframe(
-                        insider_styler,
-                        width="stretch",
-                        hide_index=True,
-                    )
-                else:
-                    st.dataframe(insider_pres, width="stretch", hide_index=True)
-
-                fig_insider = go.Figure()
-                fig_insider.add_trace(
-                    go.Bar(name="Buys", x=insider_pres["Ticker"], y=insider_pres["Buys"], marker_color=C_UP)
-                )
-                fig_insider.add_trace(
-                    go.Bar(name="Sells", x=insider_pres["Ticker"], y=insider_pres["Sells"], marker_color=C_DOWN)
-                )
-                fig_insider.update_layout(
-                    barmode="group",
-                    title=f"Insider Buys vs Sells (last {db}d)",
-                    height=320,
-                    template="stockpro",
-                )
-                st.plotly_chart(fig_insider, width="stretch")
-
-                if {"Buy Value", "Sell Value"}.issubset(insider_pres.columns):
-                    fig_insider_value = go.Figure()
-                    fig_insider_value.add_trace(
-                        go.Bar(name="Buy Value", x=insider_pres["Ticker"], y=insider_pres["Buy Value"], marker_color=C_UP)
-                    )
-                    fig_insider_value.add_trace(
-                        go.Bar(name="Sell Value", x=insider_pres["Ticker"], y=insider_pres["Sell Value"], marker_color="#c0392b")
-                    )
-                    fig_insider_value.update_layout(
+                    fig_cg = go.Figure()
+                    fig_cg.add_trace(go.Bar(name="Buys", x=pres2["Ticker"], y=pres2["Buys"], marker_color=C_UP))
+                    fig_cg.add_trace(go.Bar(name="Sells", x=pres2["Ticker"], y=pres2["Sells"], marker_color=C_DOWN))
+                    fig_cg.update_layout(
                         barmode="group",
-                        title=f"Estimated Insider Buy vs Sell Value (last {db}d)",
-                        height=320,
-                        template="stockpro",
-                        yaxis_title="Estimated $ Value",
+                        title=f"Congressional Buys vs Sells (last {db}d)",
+                        height=320, template="stockpro"
                     )
-                    st.plotly_chart(fig_insider_value, width="stretch")
+                    st.plotly_chart(fig_cg, width="stretch")
 
-            st.subheader("Insider Details by Stock")
-            for t in selected:
-                df_insider = insider_details.get(t, pd.DataFrame())
-                if df_insider.empty:
-                    continue
+                st.subheader("Trade Details by Stock")
+                for t in selected:
+                    df_cg = congress_details.get(t, pd.DataFrame())
+                    if df_cg.empty:
+                        continue
+                    rec = df_cg[df_cg["Trade Date"] >= since2]
+                    b2 = (rec["Transaction"] == "Purchase").sum()
+                    s2 = (rec["Transaction"] == "Sale").sum()
+                    with st.expander(f"{t}  |  Buys:{b2}  Sells:{s2}  (last {db}d)"):
+                        if rec.empty:
+                            st.info("No trades in this period.")
+                        else:
+                            disp = rec[[
+                                "Transaction", "Amount Range", "Politician", "Party",
+                                "Chamber", "Trade Date", "Filed Date", "Description"
+                            ]].copy()
+                            disp["Trade Date"] = disp["Trade Date"].dt.strftime("%b %d, %Y")
+                            disp["Filed Date"] = disp["Filed Date"].dt.strftime("%b %d, %Y")
 
-                rec = df_insider[df_insider["Trade Date"] >= since2]
-                b2 = (rec["Transaction"] == "Purchase").sum()
-                s2 = (rec["Transaction"] == "Sale").sum()
-                with st.expander(f"{t}  |  Insider Buys:{b2}  Sells:{s2}  (last {db}d)"):
-                    if rec.empty:
-                        st.info("No insider trades in this period.")
-                    else:
-                        disp = rec[[
-                            "Transaction", "Insider", "Title", "Shares", "Price", "Trade Value",
-                            "Shares Held", "Shares Change Pct", "Trade Date", "Reported"
-                        ]].copy()
-                        disp["Shares"] = disp["Shares"].map(lambda v: f"{int(v):,}" if pd.notna(v) else "")
-                        disp["Price"] = disp["Price"].map(lambda v: f"${v:,.2f}" if pd.notna(v) else "")
-                        disp["Trade Value"] = disp["Trade Value"].map(lambda v: f"${v:,.2f}" if pd.notna(v) else "")
-                        disp["Shares Held"] = disp["Shares Held"].map(lambda v: f"{int(v):,}" if pd.notna(v) else "")
-                        disp["Shares Change Pct"] = disp["Shares Change Pct"].map(
-                            lambda v: f"{v * 100:,.2f}%" if pd.notna(v) else ""
-                        )
-                        disp["Trade Date"] = disp["Trade Date"].dt.strftime("%b %d, %Y").fillna("")
-                        disp["Reported"] = disp["Reported"].dt.strftime("%b %d, %Y %H:%M").fillna("")
+                            def _ct(v):
+                                if v == "Purchase": return "background-color:#d5e8d4;color:#276221"
+                                if v == "Sale": return "background-color:#fce4ec;color:#9c0006"
+                                return ""
 
-                        def _it(v):
-                            if v == "Purchase": return "background-color:#d5e8d4;color:#276221"
-                            if v == "Sale": return "background-color:#fce4ec;color:#9c0006"
-                            return ""
+                            def _cp(v):
+                                if v == "Democrat": return "color:#1a5eb8;font-weight:bold"
+                                if v == "Republican": return "color:#c0392b;font-weight:bold"
+                                return ""
 
+                            st.dataframe(
+                                disp.style.map(_ct, subset=["Transaction"]).map(_cp, subset=["Party"]),
+                                width="stretch", hide_index=True
+                            )
+
+                st.markdown("---")
+                st.subheader("Insider Trading")
+                st.caption("Live from QuiverQuant — insider purchase and sale filings for each selected stock. Cached 30min.")
+
+                insider_details = {}
+                insider_errors = []
+                _in_prog = st.progress(0)
+                _in_status = st.empty()
+                _in_status.caption(f"⏳ Insider trades: 1 / {len(selected) + 1} — fetching pressure summary")
+                insider_pres, insider_pressure_error = get_insider_pressure_result(tuple(selected), db, quiver_runtime_key)
+                _in_prog.progress(1 / (len(selected) + 1))
+                if insider_pressure_error:
+                    insider_errors.append(insider_pressure_error)
+
+                for _ii, t in enumerate(selected):
+                    _in_prog.progress((_ii + 2) / (len(selected) + 1))
+                    _in_status.caption(f"⏳ Insider trades: {_ii + 2} / {len(selected) + 1} — {t}")
+                    df_insider, trade_error = get_insider_trades_result(t, quiver_runtime_key)
+                    insider_details[t] = df_insider
+                    if trade_error:
+                        insider_errors.append(trade_error)
+                _in_prog.empty()
+                _in_status.caption(f"✅ Insider trades: {len(selected) + 1} / {len(selected) + 1}")
+
+                insider_errors = list(dict.fromkeys(err for err in insider_errors if err))
+                if insider_errors:
+                    st.error("\n\n".join(insider_errors))
+                elif not insider_pres.empty or any(not df.empty for df in insider_details.values()):
+                    pass  # progress caption already shows completion
+                else:
+                    st.warning("No insider trade data was returned for the selected stocks.")
+
+                if not insider_pres.empty:
+                    def _iq(v):
+                        if v == "BUY PRESSURE": return "background-color:#c6efce;color:#276221"
+                        if v == "SELL PRESSURE": return "background-color:#ffc7ce;color:#9c0006"
+                        return "background-color:#fff2cc;color:#7d6608"
+
+                    insider_styler = insider_pres.style.map(_iq, subset=["Signal"])
+                    insider_formats = {}
+                    for col in ["Buy Shares", "Sell Shares", "Net Shares"]:
+                        if col in insider_pres.columns:
+                            insider_formats[col] = "{:,.0f}"
+                    for col in ["Buy Value", "Sell Value", "Net Value"]:
+                        if col in insider_pres.columns:
+                            insider_formats[col] = "${:,.2f}"
+                    if insider_formats:
+                        insider_styler = insider_styler.format(insider_formats)
+
+                    if "Signal" in insider_pres.columns:
                         st.dataframe(
-                            disp.style.map(_it, subset=["Transaction"]),
+                            insider_styler,
                             width="stretch",
                             hide_index=True,
                         )
+                    else:
+                        st.dataframe(insider_pres, width="stretch", hide_index=True)
+
+                    fig_insider = go.Figure()
+                    fig_insider.add_trace(
+                        go.Bar(name="Buys", x=insider_pres["Ticker"], y=insider_pres["Buys"], marker_color=C_UP)
+                    )
+                    fig_insider.add_trace(
+                        go.Bar(name="Sells", x=insider_pres["Ticker"], y=insider_pres["Sells"], marker_color=C_DOWN)
+                    )
+                    fig_insider.update_layout(
+                        barmode="group",
+                        title=f"Insider Buys vs Sells (last {db}d)",
+                        height=320,
+                        template="stockpro",
+                    )
+                    st.plotly_chart(fig_insider, width="stretch")
+
+                    if {"Buy Value", "Sell Value"}.issubset(insider_pres.columns):
+                        fig_insider_value = go.Figure()
+                        fig_insider_value.add_trace(
+                            go.Bar(name="Buy Value", x=insider_pres["Ticker"], y=insider_pres["Buy Value"], marker_color=C_UP)
+                        )
+                        fig_insider_value.add_trace(
+                            go.Bar(name="Sell Value", x=insider_pres["Ticker"], y=insider_pres["Sell Value"], marker_color="#c0392b")
+                        )
+                        fig_insider_value.update_layout(
+                            barmode="group",
+                            title=f"Estimated Insider Buy vs Sell Value (last {db}d)",
+                            height=320,
+                            template="stockpro",
+                            yaxis_title="Estimated $ Value",
+                        )
+                        st.plotly_chart(fig_insider_value, width="stretch")
+
+                st.subheader("Insider Details by Stock")
+                for t in selected:
+                    df_insider = insider_details.get(t, pd.DataFrame())
+                    if df_insider.empty:
+                        continue
+
+                    rec = df_insider[df_insider["Trade Date"] >= since2]
+                    b2 = (rec["Transaction"] == "Purchase").sum()
+                    s2 = (rec["Transaction"] == "Sale").sum()
+                    with st.expander(f"{t}  |  Insider Buys:{b2}  Sells:{s2}  (last {db}d)"):
+                        if rec.empty:
+                            st.info("No insider trades in this period.")
+                        else:
+                            disp = rec[[
+                                "Transaction", "Insider", "Title", "Shares", "Price", "Trade Value",
+                                "Shares Held", "Shares Change Pct", "Trade Date", "Reported"
+                            ]].copy()
+                            disp["Shares"] = disp["Shares"].map(lambda v: f"{int(v):,}" if pd.notna(v) else "")
+                            disp["Price"] = disp["Price"].map(lambda v: f"${v:,.2f}" if pd.notna(v) else "")
+                            disp["Trade Value"] = disp["Trade Value"].map(lambda v: f"${v:,.2f}" if pd.notna(v) else "")
+                            disp["Shares Held"] = disp["Shares Held"].map(lambda v: f"{int(v):,}" if pd.notna(v) else "")
+                            disp["Shares Change Pct"] = disp["Shares Change Pct"].map(
+                                lambda v: f"{v * 100:,.2f}%" if pd.notna(v) else ""
+                            )
+                            disp["Trade Date"] = disp["Trade Date"].dt.strftime("%b %d, %Y").fillna("")
+                            disp["Reported"] = disp["Reported"].dt.strftime("%b %d, %Y %H:%M").fillna("")
+
+                            def _it(v):
+                                if v == "Purchase": return "background-color:#d5e8d4;color:#276221"
+                                if v == "Sale": return "background-color:#fce4ec;color:#9c0006"
+                                return ""
+
+                            st.dataframe(
+                                disp.style.map(_it, subset=["Transaction"]),
+                                width="stretch",
+                                hide_index=True,
+                            )
 
     except Exception as e:
         st.error(f"Congress Trades error: {e}")
@@ -2813,294 +2934,295 @@ with tab_williams:
         if not run_williams:
             st.info("Enable **Run Williams Analysis** above.")
         else:
-            from prediction.WilliamsPredictor import (
-                analyse_stock,
-                compound_projection,
-                deterministic_projection,
-            )
-
-            # ── Analyse all selected stocks ──────────────────────────
-            _w_prog = st.progress(0)
-            _w_status = st.empty()
-            w_results = {}
-            for _wi, t in enumerate(selected):
-                _w_prog.progress((_wi + 1) / len(selected))
-                _w_status.caption(f"⏳ Williams analysis: {_wi + 1} / {len(selected)} — {t}")
-                if _wi > 0:
-                    time.sleep(0.4 + random.uniform(0, 0.3))
-                h = load_history(t, "2y")
-                if h.empty:
-                    continue
-                res = analyse_stock(h, ticker=t)
-                if res:
-                    w_results[t] = res
-            _w_prog.empty()
-            _w_status.caption(f"✅ Williams analysis: {len(w_results)} / {len(selected)}")
-
-            if not w_results:
-                st.warning("No Williams results available.")
-            else:
-                # ── Rankings Table ────────────────────────────────────
-                st.markdown("### 🏆 Williams Ranking — Top Trading Candidates")
-                st.caption(
-                    "Ranked by composite Williams Score (0-100). "
-                    "Higher = stronger momentum + contrarian buy signal."
-                )
-                rank_rows = []
-                for t, r in sorted(w_results.items(),
-                                   key=lambda x: x[1]["score"]["composite"],
-                                   reverse=True):
-                    sc = r["score"]
-                    brk = r["breakout"]
-                    brk_label = f"{'🟢' if brk['direction']=='bullish' else '🔴' if brk['direction']=='bearish' else '⚪'} {brk['direction'].title()}"
-                    rank_rows.append({
-                        "Ticker": t,
-                        "Price ($)": r["current_price"],
-                        "Williams %R": r["williams_r"],
-                        "A/D Trend": r["ad_slope"],
-                        "Breakout": brk_label,
-                        "Sentiment": r["sentiment"]["signal"].replace("_", " ").title(),
-                        "RSI": r["sentiment"]["rsi"],
-                        "Season Score": r["seasonality"]["cycle_score"],
-                        "Williams Score": sc["composite"],
-                        "Signal": sc["recommendation"],
-                    })
-                df_rank = pd.DataFrame(rank_rows)
-
-                def _w_color(val):
-                    if val in ("STRONG BUY",):
-                        return "background-color:#c6efce;color:#276221;font-weight:bold"
-                    if val in ("BUY",):
-                        return "background-color:#d5f5e3;color:#276221"
-                    if val in ("HOLD",):
-                        return "background-color:#ffeb9c;color:#9c5700"
-                    if val in ("SELL",):
-                        return "background-color:#fce4ec;color:#9c0006"
-                    if val in ("STRONG SELL",):
-                        return "background-color:#ffc7ce;color:#9c0006;font-weight:bold"
-                    return ""
-
-                st.dataframe(
-                    df_rank.style.map(_w_color, subset=["Signal"]),
-                    width="stretch", hide_index=True,
+            with tab_timer("Williams"):
+                from prediction.WilliamsPredictor import (
+                    analyse_stock,
+                    compound_projection,
+                    deterministic_projection,
                 )
 
-                # ── Score Breakdown Bar Chart ─────────────────────────
-                st.markdown("### 📊 Williams Score Breakdown")
-                top_n = sorted(w_results.items(),
-                               key=lambda x: x[1]["score"]["composite"], reverse=True)[:15]
-                brk_tickers = [t for t, _ in top_n]
-                brk_components = {
-                    "Williams %R": [w_results[t]["score"]["wr_score"] for t in brk_tickers],
-                    "A/D Trend": [w_results[t]["score"]["ad_score"] for t in brk_tickers],
-                    "Breakout": [w_results[t]["score"]["breakout_score"] for t in brk_tickers],
-                    "Seasonality": [w_results[t]["score"]["seasonality_score"] for t in brk_tickers],
-                    "Sentiment": [w_results[t]["score"]["sentiment_score"] for t in brk_tickers],
-                }
-                fig_brk = go.Figure()
-                colors = ["#3498db", C_UP, C_DOWN, C_FLAT, "#9b59b6"]
-                for idx, (comp_name, vals) in enumerate(brk_components.items()):
-                    fig_brk.add_trace(go.Bar(
-                        name=comp_name, x=brk_tickers, y=vals,
-                        marker_color=colors[idx % len(colors)]
-                    ))
-                fig_brk.update_layout(
-                    barmode="group", height=420, template="stockpro",
-                    yaxis_title="Component Score", xaxis_title="Ticker",
-                    legend={"orientation": "h", "y": 1.12}
-                )
-                st.plotly_chart(fig_brk, width="stretch")
+                # ── Analyse all selected stocks ──────────────────────────
+                _w_prog = st.progress(0)
+                _w_status = st.empty()
+                w_results = {}
+                for _wi, t in enumerate(selected):
+                    _w_prog.progress((_wi + 1) / len(selected))
+                    _w_status.caption(f"⏳ Williams analysis: {_wi + 1} / {len(selected)} — {t}")
+                    if _wi > 0:
+                        time.sleep(0.4 + random.uniform(0, 0.3))
+                    h = load_history(t, "2y")
+                    if h.empty:
+                        continue
+                    res = analyse_stock(h, ticker=t)
+                    if res:
+                        w_results[t] = res
+                _w_prog.empty()
+                _w_status.caption(f"✅ Williams analysis: {len(w_results)} / {len(selected)}")
 
-                # ── Top 5 Detailed Charts ─────────────────────────────
-                st.markdown("### 🔍 Top 5 — Detailed Williams Charts")
-                top5 = sorted(w_results.items(),
-                              key=lambda x: x[1]["score"]["composite"], reverse=True)[:5]
-
-                for t, r in top5:
-                    sc = r["score"]
-                    bc = C_UP if sc["composite"] >= 60 else C_FLAT if sc["composite"] >= 45 else C_DOWN
-                    with st.expander(
-                        f"{'🟢' if sc['composite']>=60 else '🟡' if sc['composite']>=45 else '🔴'} "
-                        f"{t}  |  Score: {sc['composite']}/100  |  {sc['recommendation']}  |  ${r['current_price']:.2f}",
-                        expanded=True
-                    ):
-                        # Score bar
-                        sp = int(sc["composite"])
-                        st.markdown(
-                            f'<div style="background:#eee;border-radius:8px;height:30px;width:100%;margin-bottom:12px">'
-                            f'<div style="background:{bc};border-radius:8px;height:30px;width:{sp}%;'
-                            f'display:flex;align-items:center;justify-content:center;color:white;font-weight:bold">'
-                            f'{sp}/100 — {sc["recommendation"]}</div></div>',
-                            unsafe_allow_html=True,
-                        )
-
-                        # Metrics row
-                        m1, m2, m3, m4, m5 = st.columns(5)
-                        m1.metric("Williams %R", f"{r['williams_r']:.0f}")
-                        m2.metric("ATR", f"${r['atr']:.2f}")
-                        m3.metric("RSI", f"{r['sentiment']['rsi']:.0f}")
-                        m4.metric("Avg Monthly", f"{r['avg_monthly_return_pct']:.1f}%")
-                        m5.metric("Ann. Vol", f"{r['annualised_volatility_pct']:.0f}%")
-
-                        # Williams %R + A/D dual chart
-                        wr_s = r["williams_r_series"].dropna().tail(120)
-                        ad_s = r["williams_ad_series"].dropna().tail(120)
-                        from plotly.subplots import make_subplots
-                        fig_w = make_subplots(
-                            rows=2, cols=1, shared_xaxes=True,
-                            subplot_titles=["Williams %R (14-day)", "Accumulation / Distribution"],
-                            vertical_spacing=0.08, row_heights=[0.5, 0.5]
-                        )
-                        # %R
-                        fig_w.add_trace(go.Scatter(
-                            x=wr_s.index, y=wr_s.values, mode="lines",
-                            line={"color": "#3498db", "width": 1.5}, name="Williams %R"
-                        ), row=1, col=1)
-                        fig_w.add_hline(y=-20, line_dash="dash", line_color="red",
-                                        annotation_text="Overbought (-20)", row=1, col=1)
-                        fig_w.add_hline(y=-80, line_dash="dash", line_color="green",
-                                        annotation_text="Oversold (-80)", row=1, col=1)
-                        fig_w.add_hrect(y0=-100, y1=-80, fillcolor="green", opacity=0.07, row=1, col=1)
-                        fig_w.add_hrect(y0=-20, y1=0, fillcolor="red", opacity=0.07, row=1, col=1)
-                        # A/D
-                        fig_w.add_trace(go.Scatter(
-                            x=ad_s.index, y=ad_s.values, mode="lines",
-                            line={"color": C_UP, "width": 1.5}, name="A/D Line"
-                        ), row=2, col=1)
-                        fig_w.update_layout(height=520, template="stockpro",
-                                            showlegend=False)
-                        st.plotly_chart(fig_w, width="stretch")
-
-                        # Seasonality bar chart
-                        seas = r["seasonality"]
-                        if seas["monthly_returns"]:
-                            months_list = list(range(1, 13))
-                            month_names = ["Jan","Feb","Mar","Apr","May","Jun",
-                                           "Jul","Aug","Sep","Oct","Nov","Dec"]
-                            vals = [seas["monthly_returns"].get(m, 0) for m in months_list]
-                            cur_m = pd.Timestamp.now().month
-                            bar_colors = ["#3498db" if m != cur_m else C_DOWN for m in months_list]
-                            fig_seas = go.Figure(go.Bar(
-                                x=month_names, y=vals, marker_color=bar_colors,
-                                text=[f"{v:.1f}%" for v in vals], textposition="outside"
-                            ))
-                            fig_seas.update_layout(
-                                title="Monthly Seasonality (avg return %)",
-                                height=320, template="stockpro",
-                                yaxis_title="Avg Return %"
-                            )
-                            st.plotly_chart(fig_seas, width="stretch")
-
-                        # Breakout & Sentiment info
-                        brk = r["breakout"]
-                        sent = r["sentiment"]
-                        info_cols = st.columns(2)
-                        with info_cols[0]:
-                            st.markdown("**Breakout Status**")
-                            if brk["breakout"]:
-                                emoji = "🟢" if brk["direction"] == "bullish" else "🔴"
-                                st.success(f"{emoji} **{brk['direction'].upper()} BREAKOUT** — Strength: {brk['strength']:.1%}")
-                            else:
-                                st.info("⚪ No breakout detected — consolidation phase")
-                        with info_cols[1]:
-                            st.markdown("**Sentiment / Crowd Position**")
-                            if "extreme" in sent["signal"]:
-                                st.warning(f"⚠️ **{sent['signal'].replace('_',' ').upper()}** — RSI: {sent['rsi']:.0f} — Contrarian opportunity!")
-                            else:
-                                st.info(f"Sentiment: {sent['signal'].title()} — RSI: {sent['rsi']:.0f}")
-
-                # ── $10K → $1M Compounding Simulator ──────────────────
-                st.markdown("---")
-                st.markdown("### 💰 $10K → $1M Compounding Simulator")
-                st.caption(
-                    "Larry Williams turned $10K into $1.1M in 12 months using aggressive compounding. "
-                    "This simulator shows what's needed — and how your top stocks could perform."
-                )
-
-                sim_cols = st.columns(4)
-                initial_cap = sim_cols[0].number_input("Starting Capital ($)", value=10000, step=1000, key="w_cap")
-                target_val = sim_cols[1].number_input("Target ($)", value=1000000, step=100000, key="w_target")
-                sim_months = sim_cols[2].number_input("Months", value=12, min_value=1, max_value=60, key="w_months")
-                trades_pm = sim_cols[3].number_input("Trades/Month", value=10, min_value=1, max_value=50, key="w_trades")
-
-                sim_cols2 = st.columns(3)
-                win_rate = sim_cols2[0].slider("Win Rate %", 40, 80, 58, key="w_winrate") / 100
-                risk_pct = sim_cols2[1].slider("Risk per Trade %", 1, 15, 5, key="w_risk")
-                avg_trade = sim_cols2[2].slider("Avg Win %", 1, 30, 8, key="w_avgtrade")
-
-                # Required monthly return
-                req = deterministic_projection(0, initial_cap, sim_months, target_val)
-                st.info(f"📐 To go from **${initial_cap:,.0f}** → **${target_val:,.0f}** in {sim_months} months, "
-                        f"you need **{req['required_monthly_return_pct']:.1f}% compound monthly return**.")
-
-                # Run simulation
-                import numpy as np
-                np_seed = st.checkbox("Fix random seed (reproducible)", value=True, key="w_seed")
-                if np_seed:
-                    np.random.seed(42)
-                sim = compound_projection(
-                    avg_trade_return_pct=avg_trade,
-                    trades_per_month=trades_pm,
-                    win_rate=win_rate,
-                    risk_per_trade_pct=risk_pct,
-                    initial_capital=initial_cap,
-                    months=sim_months,
-                    target=target_val,
-                )
-
-                # Equity curve chart
-                df_curve = pd.DataFrame(sim["curve"])
-                fig_eq = go.Figure()
-                fig_eq.add_trace(go.Scatter(
-                    x=df_curve["month"], y=df_curve["equity"],
-                    mode="lines+markers", name="Portfolio Value",
-                    line={"color": C_UP if sim["target_reached"] else C_DOWN, "width": 3},
-                    fill="tozeroy", fillcolor="rgba(46,204,113,0.1)" if sim["target_reached"] else "rgba(231,76,60,0.1)",
-                ))
-                fig_eq.add_hline(y=target_val, line_dash="dash", line_color="gold", line_width=2,
-                                 annotation_text=f"Target: ${target_val:,.0f}")
-                fig_eq.update_layout(
-                    title="Equity Curve — Williams Compounding Strategy",
-                    xaxis_title="Month", yaxis_title="Portfolio Value ($)",
-                    height=480, template="stockpro",
-                    yaxis_type="log",
-                )
-                st.plotly_chart(fig_eq, width="stretch")
-
-                # Results
-                r1, r2, r3, r4 = st.columns(4)
-                r1.metric("Final Equity", f"${sim['final_equity']:,.0f}")
-                r2.metric("Total Return", f"{sim['total_return_pct']:,.0f}%")
-                r3.metric("Target Reached", "✅ YES" if sim["target_reached"] else "❌ NO")
-                r4.metric("Required Monthly", f"{sim['required_monthly_return_pct']:.1f}%")
-
-                if sim["target_reached"]:
-                    st.success(f"🎉 With these parameters, **${initial_cap:,.0f} → ${sim['final_equity']:,.0f}** in {sim_months} months!")
+                if not w_results:
+                    st.warning("No Williams results available.")
                 else:
-                    st.warning(
-                        f"With current settings, portfolio reaches **${sim['final_equity']:,.0f}** — "
-                        f"short of ${target_val:,.0f}. Try increasing win rate, avg win %, or trades/month."
+                    # ── Rankings Table ────────────────────────────────────
+                    st.markdown("### 🏆 Williams Ranking — Top Trading Candidates")
+                    st.caption(
+                        "Ranked by composite Williams Score (0-100). "
+                        "Higher = stronger momentum + contrarian buy signal."
+                    )
+                    rank_rows = []
+                    for t, r in sorted(w_results.items(),
+                                       key=lambda x: x[1]["score"]["composite"],
+                                       reverse=True):
+                        sc = r["score"]
+                        brk = r["breakout"]
+                        brk_label = f"{'🟢' if brk['direction']=='bullish' else '🔴' if brk['direction']=='bearish' else '⚪'} {brk['direction'].title()}"
+                        rank_rows.append({
+                            "Ticker": t,
+                            "Price ($)": r["current_price"],
+                            "Williams %R": r["williams_r"],
+                            "A/D Trend": r["ad_slope"],
+                            "Breakout": brk_label,
+                            "Sentiment": r["sentiment"]["signal"].replace("_", " ").title(),
+                            "RSI": r["sentiment"]["rsi"],
+                            "Season Score": r["seasonality"]["cycle_score"],
+                            "Williams Score": sc["composite"],
+                            "Signal": sc["recommendation"],
+                        })
+                    df_rank = pd.DataFrame(rank_rows)
+
+                    def _w_color(val):
+                        if val in ("STRONG BUY",):
+                            return "background-color:#c6efce;color:#276221;font-weight:bold"
+                        if val in ("BUY",):
+                            return "background-color:#d5f5e3;color:#276221"
+                        if val in ("HOLD",):
+                            return "background-color:#ffeb9c;color:#9c5700"
+                        if val in ("SELL",):
+                            return "background-color:#fce4ec;color:#9c0006"
+                        if val in ("STRONG SELL",):
+                            return "background-color:#ffc7ce;color:#9c0006;font-weight:bold"
+                        return ""
+
+                    st.dataframe(
+                        df_rank.style.map(_w_color, subset=["Signal"]),
+                        width="stretch", hide_index=True,
                     )
 
-                # ── Per-Stock Projection ──────────────────────────────
-                st.markdown("### 📈 Per-Stock Growth Potential (Deterministic)")
-                st.caption("Based on each stock's historical average monthly return, compounded over the chosen period.")
-                proj_rows = []
-                for t, r in sorted(w_results.items(),
-                                   key=lambda x: x[1]["avg_monthly_return_pct"], reverse=True):
-                    proj = deterministic_projection(
-                        r["avg_monthly_return_pct"], initial_cap, sim_months, target_val
+                    # ── Score Breakdown Bar Chart ─────────────────────────
+                    st.markdown("### 📊 Williams Score Breakdown")
+                    top_n = sorted(w_results.items(),
+                                   key=lambda x: x[1]["score"]["composite"], reverse=True)[:15]
+                    brk_tickers = [t for t, _ in top_n]
+                    brk_components = {
+                        "Williams %R": [w_results[t]["score"]["wr_score"] for t in brk_tickers],
+                        "A/D Trend": [w_results[t]["score"]["ad_score"] for t in brk_tickers],
+                        "Breakout": [w_results[t]["score"]["breakout_score"] for t in brk_tickers],
+                        "Seasonality": [w_results[t]["score"]["seasonality_score"] for t in brk_tickers],
+                        "Sentiment": [w_results[t]["score"]["sentiment_score"] for t in brk_tickers],
+                    }
+                    fig_brk = go.Figure()
+                    colors = ["#3498db", C_UP, C_DOWN, C_FLAT, "#9b59b6"]
+                    for idx, (comp_name, vals) in enumerate(brk_components.items()):
+                        fig_brk.add_trace(go.Bar(
+                            name=comp_name, x=brk_tickers, y=vals,
+                            marker_color=colors[idx % len(colors)]
+                        ))
+                    fig_brk.update_layout(
+                        barmode="group", height=420, template="stockpro",
+                        yaxis_title="Component Score", xaxis_title="Ticker",
+                        legend={"orientation": "h", "y": 1.12}
                     )
-                    proj_rows.append({
-                        "Ticker": t,
-                        "Avg Monthly %": r["avg_monthly_return_pct"],
-                        "Williams Score": r["score"]["composite"],
-                        f"${initial_cap:,.0f} → (in {sim_months}mo)": f"${proj['final_equity']:,.0f}",
-                        "Total Return %": f"{proj['total_return_pct']:,.1f}%",
-                        "Target?": "✅" if proj["target_reached"] else "❌",
-                    })
-                df_proj = pd.DataFrame(proj_rows)
-                st.dataframe(df_proj, width="stretch", hide_index=True)
+                    st.plotly_chart(fig_brk, width="stretch")
+
+                    # ── Top 5 Detailed Charts ─────────────────────────────
+                    st.markdown("### 🔍 Top 5 — Detailed Williams Charts")
+                    top5 = sorted(w_results.items(),
+                                  key=lambda x: x[1]["score"]["composite"], reverse=True)[:5]
+
+                    for t, r in top5:
+                        sc = r["score"]
+                        bc = C_UP if sc["composite"] >= 60 else C_FLAT if sc["composite"] >= 45 else C_DOWN
+                        with st.expander(
+                            f"{'🟢' if sc['composite']>=60 else '🟡' if sc['composite']>=45 else '🔴'} "
+                            f"{t}  |  Score: {sc['composite']}/100  |  {sc['recommendation']}  |  ${r['current_price']:.2f}",
+                            expanded=True
+                        ):
+                            # Score bar
+                            sp = int(sc["composite"])
+                            st.markdown(
+                                f'<div style="background:#eee;border-radius:8px;height:30px;width:100%;margin-bottom:12px">'
+                                f'<div style="background:{bc};border-radius:8px;height:30px;width:{sp}%;'
+                                f'display:flex;align-items:center;justify-content:center;color:white;font-weight:bold">'
+                                f'{sp}/100 — {sc["recommendation"]}</div></div>',
+                                unsafe_allow_html=True,
+                            )
+
+                            # Metrics row
+                            m1, m2, m3, m4, m5 = st.columns(5)
+                            m1.metric("Williams %R", f"{r['williams_r']:.0f}")
+                            m2.metric("ATR", f"${r['atr']:.2f}")
+                            m3.metric("RSI", f"{r['sentiment']['rsi']:.0f}")
+                            m4.metric("Avg Monthly", f"{r['avg_monthly_return_pct']:.1f}%")
+                            m5.metric("Ann. Vol", f"{r['annualised_volatility_pct']:.0f}%")
+
+                            # Williams %R + A/D dual chart
+                            wr_s = r["williams_r_series"].dropna().tail(120)
+                            ad_s = r["williams_ad_series"].dropna().tail(120)
+                            from plotly.subplots import make_subplots
+                            fig_w = make_subplots(
+                                rows=2, cols=1, shared_xaxes=True,
+                                subplot_titles=["Williams %R (14-day)", "Accumulation / Distribution"],
+                                vertical_spacing=0.08, row_heights=[0.5, 0.5]
+                            )
+                            # %R
+                            fig_w.add_trace(go.Scatter(
+                                x=wr_s.index, y=wr_s.values, mode="lines",
+                                line={"color": "#3498db", "width": 1.5}, name="Williams %R"
+                            ), row=1, col=1)
+                            fig_w.add_hline(y=-20, line_dash="dash", line_color="red",
+                                            annotation_text="Overbought (-20)", row=1, col=1)
+                            fig_w.add_hline(y=-80, line_dash="dash", line_color="green",
+                                            annotation_text="Oversold (-80)", row=1, col=1)
+                            fig_w.add_hrect(y0=-100, y1=-80, fillcolor="green", opacity=0.07, row=1, col=1)
+                            fig_w.add_hrect(y0=-20, y1=0, fillcolor="red", opacity=0.07, row=1, col=1)
+                            # A/D
+                            fig_w.add_trace(go.Scatter(
+                                x=ad_s.index, y=ad_s.values, mode="lines",
+                                line={"color": C_UP, "width": 1.5}, name="A/D Line"
+                            ), row=2, col=1)
+                            fig_w.update_layout(height=520, template="stockpro",
+                                                showlegend=False)
+                            st.plotly_chart(fig_w, width="stretch")
+
+                            # Seasonality bar chart
+                            seas = r["seasonality"]
+                            if seas["monthly_returns"]:
+                                months_list = list(range(1, 13))
+                                month_names = ["Jan","Feb","Mar","Apr","May","Jun",
+                                               "Jul","Aug","Sep","Oct","Nov","Dec"]
+                                vals = [seas["monthly_returns"].get(m, 0) for m in months_list]
+                                cur_m = pd.Timestamp.now().month
+                                bar_colors = ["#3498db" if m != cur_m else C_DOWN for m in months_list]
+                                fig_seas = go.Figure(go.Bar(
+                                    x=month_names, y=vals, marker_color=bar_colors,
+                                    text=[f"{v:.1f}%" for v in vals], textposition="outside"
+                                ))
+                                fig_seas.update_layout(
+                                    title="Monthly Seasonality (avg return %)",
+                                    height=320, template="stockpro",
+                                    yaxis_title="Avg Return %"
+                                )
+                                st.plotly_chart(fig_seas, width="stretch")
+
+                            # Breakout & Sentiment info
+                            brk = r["breakout"]
+                            sent = r["sentiment"]
+                            info_cols = st.columns(2)
+                            with info_cols[0]:
+                                st.markdown("**Breakout Status**")
+                                if brk["breakout"]:
+                                    emoji = "🟢" if brk["direction"] == "bullish" else "🔴"
+                                    st.success(f"{emoji} **{brk['direction'].upper()} BREAKOUT** — Strength: {brk['strength']:.1%}")
+                                else:
+                                    st.info("⚪ No breakout detected — consolidation phase")
+                            with info_cols[1]:
+                                st.markdown("**Sentiment / Crowd Position**")
+                                if "extreme" in sent["signal"]:
+                                    st.warning(f"⚠️ **{sent['signal'].replace('_',' ').upper()}** — RSI: {sent['rsi']:.0f} — Contrarian opportunity!")
+                                else:
+                                    st.info(f"Sentiment: {sent['signal'].title()} — RSI: {sent['rsi']:.0f}")
+
+                    # ── $10K → $1M Compounding Simulator ──────────────────
+                    st.markdown("---")
+                    st.markdown("### 💰 $10K → $1M Compounding Simulator")
+                    st.caption(
+                        "Larry Williams turned $10K into $1.1M in 12 months using aggressive compounding. "
+                        "This simulator shows what's needed — and how your top stocks could perform."
+                    )
+
+                    sim_cols = st.columns(4)
+                    initial_cap = sim_cols[0].number_input("Starting Capital ($)", value=10000, step=1000, key="w_cap")
+                    target_val = sim_cols[1].number_input("Target ($)", value=1000000, step=100000, key="w_target")
+                    sim_months = sim_cols[2].number_input("Months", value=12, min_value=1, max_value=60, key="w_months")
+                    trades_pm = sim_cols[3].number_input("Trades/Month", value=10, min_value=1, max_value=50, key="w_trades")
+
+                    sim_cols2 = st.columns(3)
+                    win_rate = sim_cols2[0].slider("Win Rate %", 40, 80, 58, key="w_winrate") / 100
+                    risk_pct = sim_cols2[1].slider("Risk per Trade %", 1, 15, 5, key="w_risk")
+                    avg_trade = sim_cols2[2].slider("Avg Win %", 1, 30, 8, key="w_avgtrade")
+
+                    # Required monthly return
+                    req = deterministic_projection(0, initial_cap, sim_months, target_val)
+                    st.info(f"📐 To go from **${initial_cap:,.0f}** → **${target_val:,.0f}** in {sim_months} months, "
+                            f"you need **{req['required_monthly_return_pct']:.1f}% compound monthly return**.")
+
+                    # Run simulation
+                    import numpy as np
+                    np_seed = st.checkbox("Fix random seed (reproducible)", value=True, key="w_seed")
+                    if np_seed:
+                        np.random.seed(42)
+                    sim = compound_projection(
+                        avg_trade_return_pct=avg_trade,
+                        trades_per_month=trades_pm,
+                        win_rate=win_rate,
+                        risk_per_trade_pct=risk_pct,
+                        initial_capital=initial_cap,
+                        months=sim_months,
+                        target=target_val,
+                    )
+
+                    # Equity curve chart
+                    df_curve = pd.DataFrame(sim["curve"])
+                    fig_eq = go.Figure()
+                    fig_eq.add_trace(go.Scatter(
+                        x=df_curve["month"], y=df_curve["equity"],
+                        mode="lines+markers", name="Portfolio Value",
+                        line={"color": C_UP if sim["target_reached"] else C_DOWN, "width": 3},
+                        fill="tozeroy", fillcolor="rgba(46,204,113,0.1)" if sim["target_reached"] else "rgba(231,76,60,0.1)",
+                    ))
+                    fig_eq.add_hline(y=target_val, line_dash="dash", line_color="gold", line_width=2,
+                                     annotation_text=f"Target: ${target_val:,.0f}")
+                    fig_eq.update_layout(
+                        title="Equity Curve — Williams Compounding Strategy",
+                        xaxis_title="Month", yaxis_title="Portfolio Value ($)",
+                        height=480, template="stockpro",
+                        yaxis_type="log",
+                    )
+                    st.plotly_chart(fig_eq, width="stretch")
+
+                    # Results
+                    r1, r2, r3, r4 = st.columns(4)
+                    r1.metric("Final Equity", f"${sim['final_equity']:,.0f}")
+                    r2.metric("Total Return", f"{sim['total_return_pct']:,.0f}%")
+                    r3.metric("Target Reached", "✅ YES" if sim["target_reached"] else "❌ NO")
+                    r4.metric("Required Monthly", f"{sim['required_monthly_return_pct']:.1f}%")
+
+                    if sim["target_reached"]:
+                        st.success(f"🎉 With these parameters, **${initial_cap:,.0f} → ${sim['final_equity']:,.0f}** in {sim_months} months!")
+                    else:
+                        st.warning(
+                            f"With current settings, portfolio reaches **${sim['final_equity']:,.0f}** — "
+                            f"short of ${target_val:,.0f}. Try increasing win rate, avg win %, or trades/month."
+                        )
+
+                    # ── Per-Stock Projection ──────────────────────────────
+                    st.markdown("### 📈 Per-Stock Growth Potential (Deterministic)")
+                    st.caption("Based on each stock's historical average monthly return, compounded over the chosen period.")
+                    proj_rows = []
+                    for t, r in sorted(w_results.items(),
+                                       key=lambda x: x[1]["avg_monthly_return_pct"], reverse=True):
+                        proj = deterministic_projection(
+                            r["avg_monthly_return_pct"], initial_cap, sim_months, target_val
+                        )
+                        proj_rows.append({
+                            "Ticker": t,
+                            "Avg Monthly %": r["avg_monthly_return_pct"],
+                            "Williams Score": r["score"]["composite"],
+                            f"${initial_cap:,.0f} → (in {sim_months}mo)": f"${proj['final_equity']:,.0f}",
+                            "Total Return %": f"{proj['total_return_pct']:,.1f}%",
+                            "Target?": "✅" if proj["target_reached"] else "❌",
+                        })
+                    df_proj = pd.DataFrame(proj_rows)
+                    st.dataframe(df_proj, width="stretch", hide_index=True)
 
     except Exception as e:
         st.error(f"Williams Prediction error: {e}")

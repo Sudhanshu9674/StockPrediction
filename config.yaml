@@ -71,7 +71,25 @@ stocks:
     - UBER
     - NFLX
     - TM
-
+    # Beena Stocks
+    - QQQ
+    - ONDS
+    - OPEN
+    - BYND
+    - TWAV
+    - SPCE
+    - ABAT
+    - BULL
+    - GOVX
+    - PRFX
+    - ZENA
+    - AZI
+    - ATPC
+    - ZBAO
+    - GMM
+    - WOK
+    - BJDX
+    - CYAB
 paths:
   pdf_output: "stockdata/pdf_gen"
   name_mapping: "stockdata/stock_ratio/jsonData/name_mapping.json"
