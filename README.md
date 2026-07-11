@@ -4,10 +4,20 @@ A full-stack stock analysis and forecasting dashboard built with Streamlit, Prop
 
 ---
 
+## Navigation
+
+Views are chosen from the **sidebar menu** (🧭 Menu). Only the open view runs its
+code, so the app loads fast and there's nothing to "enable" — each view shows a
+spinner and a **load-time badge** while it fetches, plus a one-line write-up of
+what it does. A **market-status strip** at the top shows the current NYSE session
+(pre-market / regular / after-hours) in Eastern Time, and closes on weekends and
+holidays.
+
 ## Features
 
-| Tab | What it does |
+| View | What it does |
 |---|---|
+| **⚡ Live / Day Trading** | Intraday candles with VWAP, EMA 9/20, RSI, MACD and pivot support/resistance, a Buy/Sell/Wait signal, and auto-refresh (Yahoo data ~15 min delayed) |
 | **Summary** | Key financial metrics (P/E, Beta, Market Cap, Dividends) for all selected stocks |
 | **Price Targets** | Prophet forecasts at +30 days, +180 days, +1 year with confidence bands |
 | **Buy Signals** | 6-signal composite buy score (Seasonal + Price vs Low + Momentum + Prophet + News + Congress) |

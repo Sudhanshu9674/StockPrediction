@@ -54,9 +54,9 @@ def _warm_yf_crumb() -> bool:
 
 @contextmanager
 def tab_timer(label: str):
-    """Show a live 'Loading…' badge while a tab's data loads, then replace it with
-    the elapsed time ('✅ … loaded in X.XXs'). Wrap a tab's load body with this so
-    you can see exactly how long each tab takes after ticking its Run checkbox."""
+    """Show an animated spinner + 'Loading…' badge while a view's data loads,
+    then replace the badge with the elapsed time ('✅ … loaded in X.XXs'). Wrap a
+    view's load body with this so you can see how long each view takes."""
     t0 = time.perf_counter()
     badge = st.empty()
     badge.markdown(
@@ -65,7 +65,8 @@ def tab_timer(label: str):
     )
     ok = True
     try:
-        yield
+        with st.spinner(f"Loading {label}…"):
+            yield
     except Exception:
         ok = False
         raise
@@ -107,6 +108,12 @@ def yf_history_safe(ticker_str: str, **kwargs):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import STOCK_CATEGORIES, STOCK_SYMBOLS
+from market_hours import (
+    AFTERHOURS_CLOSE,
+    PREMARKET_OPEN,
+    REGULAR_OPEN,
+    get_market_status,
+)
 from dashboard_utils import (
     merge_resource_urls,
     normalize_congress_pressure,
@@ -126,6 +133,54 @@ st.set_page_config(
     initial_sidebar_state="expanded",
     menu_items={"About": "### 📈 Stock Prediction Pro\nML-powered stock analysis dashboard.\n\nSee **Resources Used** in the sidebar for data sources."},
 )
+
+# ── Theme: Day (light) · Night (dark) · Hybrid (dark sidebar + light content) ──
+# Read the choice from session_state up front so the CSS below reflects it; the
+# picker (keyed "sp_theme") lives in the sidebar and re-runs the app on change.
+_THEME = st.session_state.setdefault("sp_theme", "Day")
+
+
+def _theme_css(theme: str) -> str:
+    """Return a <style> block overriding the design tokens for the chosen theme.
+    Day is the base (no override); Night recolors surfaces dark; Hybrid keeps a
+    light content area with a dark sidebar."""
+    if theme == "Night":
+        return """
+<style>
+:root {
+  --sp-primary:#818cf8; --sp-primary-dark:#6366f1; --sp-accent:#22d3ee;
+  --sp-bg:#12141c; --sp-card:#1b1e29; --sp-border:#2b2f3d;
+  --sp-text:#e6e8ef; --sp-muted:#9aa3b2;
+}
+.stApp, [data-testid="stAppViewContainer"] { background:#0e1016; }
+[data-testid="stHeader"] { background:transparent; }
+[data-testid="stSidebar"] { background:#161923; }
+.stApp, .stMarkdown, p, li, label, [data-testid="stMarkdownContainer"] { color:var(--sp-text); }
+h1,h2,h3,h4,h5 { color:#f3f4f7 !important; }
+[data-testid="stMetric"] { background:var(--sp-card); }
+[data-testid="stMetricValue"] { color:#f5f6fa !important; }
+[data-baseweb="select"]>div, .stTextInput input, .stNumberInput input,
+[data-baseweb="input"], [data-baseweb="popover"], [data-baseweb="menu"] {
+  background:#232735 !important; color:var(--sp-text) !important; border-color:var(--sp-border) !important;
+}
+[data-testid="stExpander"] summary { color:var(--sp-text) !important; }
+[data-testid="stAlert"] { background:#1b1e29; }
+</style>"""
+    if theme == "Hybrid":
+        return """
+<style>
+[data-testid="stSidebar"] { background:#151827; }
+[data-testid="stSidebar"] * { color:#e6e8ef; }
+[data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { color:#c7d2fe !important; }
+[data-testid="stSidebar"] [data-baseweb="select"]>div,
+[data-testid="stSidebar"] .stTextInput input, [data-testid="stSidebar"] .stNumberInput input {
+  background:#20243400 !important; border-color:#2b2f3d !important; color:#e6e8ef !important;
+}
+[data-testid="stSidebar"] hr { border-color:#2b2f3d; }
+</style>"""
+    return ""
+
+
 st.markdown("""
 <style>
 :root {
@@ -196,6 +251,39 @@ h2 { font-size:1.35rem; } h3 { font-size:1.1rem; }
 [data-testid="stSidebar"] [data-testid="stHeadingWithActionElements"] h2 { font-size:1.15rem; }
 [data-testid="stSidebar"] hr { margin:.6rem 0; border-color:var(--sp-border); }
 
+/* ── Sidebar nav menu: turn the radio into pro nav items ──── */
+.sp-brand {
+  display:flex; align-items:center; gap:8px; font-weight:800; font-size:1.05rem;
+  color:var(--sp-text); margin:0 0 14px 2px; letter-spacing:-.2px;
+}
+.sp-brand span { background:linear-gradient(120deg,var(--sp-primary-dark),var(--sp-accent));
+  -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; }
+.sp-nav-title {
+  font-size:.72rem; font-weight:800; letter-spacing:.12em; text-transform:uppercase;
+  color:var(--sp-muted); margin:2px 0 8px 4px;
+}
+[data-testid="stSidebar"] div[role="radiogroup"] { gap:3px; }
+[data-testid="stSidebar"] div[role="radiogroup"] > label {
+  display:flex; align-items:center; width:100%; margin:0;
+  padding:9px 12px; border-radius:10px; cursor:pointer;
+  font-weight:600; font-size:.9rem; color:var(--sp-text);
+  border:1px solid transparent; transition:background .15s ease, border-color .15s ease;
+}
+[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+  background:rgba(127,131,163,.14);
+  border-color:var(--sp-border);
+}
+/* hide the default radio dot */
+[data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child { display:none; }
+[data-testid="stSidebar"] div[role="radiogroup"] > label > div { color:inherit; }
+/* active item (uses :has — modern browsers) */
+[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
+  background:linear-gradient(120deg,var(--sp-primary-dark),var(--sp-primary));
+  color:#fff; border-color:transparent;
+  box-shadow:0 6px 16px -10px rgba(79,70,229,.9);
+}
+[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) div { color:#fff !important; }
+
 /* ── Inputs & selects → rounded, on-surface ──────────────── */
 [data-baseweb="select"]>div, .stTextInput input, .stNumberInput input {
   border-radius:10px !important; border-color:var(--sp-border) !important;
@@ -220,8 +308,72 @@ h2 { font-size:1.35rem; } h3 { font-size:1.1rem; }
 .sp-timer-load { background:#eef2ff; color:#4f46e5; border:1px solid #c7d2fe; }
 .sp-timer-done { background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; }
 .sp-timer-fail { background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; }
+
+/* ── Market-status strip ─────────────────────────────────── */
+.sp-market {
+  display:flex; flex-wrap:wrap; align-items:center; gap:10px 14px;
+  background:var(--sp-card); border:1px solid var(--sp-border);
+  border-radius:14px; padding:10px 14px; margin:0 0 16px;
+  box-shadow:0 2px 8px -4px rgba(30,34,51,.08);
+}
+.sp-market-badge {
+  display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap;
+  font-weight:800; font-size:.95rem; padding:6px 14px; border-radius:999px;
+}
+.sp-market-badge .sp-market-detail { font-weight:600; font-size:.8rem; opacity:.8; }
+.sp-mk-open   { background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; }
+.sp-mk-pre    { background:#fffbeb; color:#b45309; border:1px solid #fde68a; }
+.sp-mk-after  { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; }
+.sp-mk-closed { background:#f8fafc; color:#64748b; border:1px solid #e2e8f0; }
+.sp-sessions { display:flex; flex-wrap:wrap; gap:8px; margin-left:auto; }
+.sp-sess {
+  display:flex; flex-direction:column; line-height:1.25;
+  padding:5px 12px; border-radius:10px; border:1px solid var(--sp-border);
+  background:var(--sp-bg); min-width:0;
+}
+.sp-sess-name { font-weight:700; font-size:.78rem; color:var(--sp-text); }
+.sp-sess-time { font-size:.72rem; color:var(--sp-muted); font-variant-numeric:tabular-nums; }
+.sp-sess-active {
+  background:linear-gradient(120deg,var(--sp-primary-dark),var(--sp-primary));
+  border-color:transparent; box-shadow:0 6px 16px -8px rgba(79,70,229,.7);
+}
+.sp-sess-active .sp-sess-name, .sp-sess-active .sp-sess-time { color:#fff; }
+.sp-sess-dim { opacity:.5; }
+
+/* ══ Responsive ══════════════════════════════════════════════ */
+/* Let Streamlit column rows wrap instead of squishing on narrow screens. */
+@media (max-width: 760px) {
+  [data-testid="stHorizontalBlock"] { flex-wrap:wrap; gap:.5rem; }
+  [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+  [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+    flex:1 1 46% !important; min-width:46% !important;
+  }
+  .block-container { padding-left:.7rem; padding-right:.7rem; padding-top:.8rem; }
+  .sp-hero { padding:16px 18px; border-radius:14px; }
+  .sp-hero h1 { font-size:1.3rem; }
+  .sp-hero p  { font-size:.8rem; }
+  .sp-hero .sp-logo { font-size:1.9rem; }
+  .sp-sessions { margin-left:0; width:100%; }
+  .sp-sess { flex:1 1 30%; }
+  .stTabs [data-baseweb="tab"] { padding:7px 11px; font-size:.8rem; }
+  [data-testid="stMetricValue"] { font-size:1.3rem; }
+}
+@media (max-width: 460px) {
+  [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+  [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+    flex:1 1 100% !important; min-width:100% !important;
+  }
+  .sp-sess { flex:1 1 100%; }
+}
+/* Wide content (tables/charts) must scroll within their box, never the page. */
+[data-testid="stDataFrame"], [data-testid="stTable"] { max-width:100%; overflow-x:auto; }
+img, [data-testid="stPlotlyChart"] { max-width:100%; }
 </style>
 """, unsafe_allow_html=True)
+
+# Apply the selected theme's overrides on top of the base (light) styles.
+st.markdown(_theme_css(_THEME), unsafe_allow_html=True)
+
 st.markdown("""
 <div class="sp-hero">
   <div class="sp-logo">\U0001f4c8</div>
@@ -231,6 +383,66 @@ st.markdown("""
   </div>
 </div>
 """, unsafe_allow_html=True)
+
+
+def _fmt_clock(t) -> str:
+    """Format a datetime.time as e.g. '9:30 AM' (platform-independent)."""
+    hour = t.hour % 12 or 12
+    return f"{hour}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
+
+
+def render_market_status() -> None:
+    """Render the NYSE market-status strip (Eastern Time): live session badge +
+    pre-market / regular / after-hours windows, closed on weekends & holidays."""
+    s = get_market_status()
+    session = s["session"]
+    tz = s["tz"]
+    now_str = _fmt_clock(s["now"].time())
+    reg_close = s["regular_close"]
+
+    state = {
+        "Open":        ("open",   "🟢", "Market Open"),
+        "Pre-Market":  ("pre",    "🌅", "Pre-Market"),
+        "After-Hours": ("after",  "🌆", "After-Hours"),
+        "Closed":      ("closed", "🔴", "Market Closed"),
+    }
+    cls, icon, label = state[session]
+
+    if session == "Closed" and s.get("reason"):
+        detail = f"{s['reason']} · {now_str} {tz}"
+    elif s.get("early_close"):
+        detail = f"{now_str} {tz} · Half-day, closes {_fmt_clock(reg_close)}"
+    else:
+        detail = f"{now_str} {tz} · Mon–Fri"
+
+    pills = [
+        ("Pre-Market", PREMARKET_OPEN, REGULAR_OPEN, "🌅", "Pre-Market"),
+        ("Regular",    REGULAR_OPEN,   reg_close,    "🟢", "Open"),
+        ("After-Hours", reg_close,     AFTERHOURS_CLOSE, "🌆", "After-Hours"),
+    ]
+    closed_all = session == "Closed"
+    pill_html = ""
+    for name, a, b, ic, active_when in pills:
+        active = "sp-sess-active" if (session == active_when and not closed_all) else ""
+        dim = "sp-sess-dim" if closed_all else ""
+        pill_html += (
+            f"<div class='sp-sess {active} {dim}'>"
+            f"<span class='sp-sess-name'>{ic} {name}</span>"
+            f"<span class='sp-sess-time'>{_fmt_clock(a)} – {_fmt_clock(b)} ET</span>"
+            f"</div>"
+        )
+
+    st.markdown(
+        f"<div class='sp-market'>"
+        f"<div class='sp-market-badge sp-mk-{cls}'>{icon} <b>{label}</b>"
+        f"<span class='sp-market-detail'>{detail}</span></div>"
+        f"<div class='sp-sessions'>{pill_html}</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+
+render_market_status()
 
 # ======================================================================
 # CHART THEME — one validated palette + a shared Plotly template
@@ -285,7 +497,35 @@ _pio.templates["stockpro"] = go.layout.Template(
                         font=dict(family="Inter, system-ui, sans-serif", color=_INK, size=12)),
     )
 )
-_pio.templates.default = "stockpro"
+
+# Dark chart theme for Night mode — same palette, dark surfaces/ink.
+_DINK, _DMUTED, _DGRID, _DAXIS = "#e6e8ef", "#9aa3b2", "#2b2f3d", "#3a3f4f"
+_pio.templates["stockpro_dark"] = go.layout.Template(
+    layout=dict(
+        colorway=CHART_PALETTE,
+        font=dict(family="Inter, system-ui, -apple-system, 'Segoe UI', sans-serif",
+                  color=_DINK, size=13),
+        title=dict(font=dict(size=16, color=_DINK), x=0.01, xanchor="left"),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="#1b1e29",
+        colorscale=dict(sequential=[[0.0, "#0d366b"], [0.5, "#3987e5"], [1.0, "#cde2fb"]]),
+        margin=dict(l=48, r=24, t=52, b=44),
+        xaxis=dict(gridcolor=_DGRID, linecolor=_DAXIS, zerolinecolor=_DGRID,
+                   ticks="outside", tickcolor=_DAXIS, tickfont=dict(color=_DMUTED, size=11),
+                   title=dict(font=dict(color=_DMUTED, size=12))),
+        yaxis=dict(gridcolor=_DGRID, linecolor=_DAXIS, zerolinecolor=_DGRID,
+                   tickfont=dict(color=_DMUTED, size=11),
+                   title=dict(font=dict(color=_DMUTED, size=12))),
+        legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(color=_DINK, size=11),
+                    orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        hoverlabel=dict(bgcolor="#232735", bordercolor=_DGRID,
+                        font=dict(family="Inter, system-ui, sans-serif", color=_DINK, size=12)),
+    )
+)
+
+# Charts reference CHART_TEMPLATE so they follow the selected theme.
+CHART_TEMPLATE = "stockpro_dark" if _THEME == "Night" else "stockpro"
+_pio.templates.default = CHART_TEMPLATE
 
 # Silence yfinance's own console noise (e.g. the multi-line "N Failed
 # downloads: [...] YFRateLimitError" dump when a bulk request is throttled).
@@ -324,7 +564,61 @@ def get_recorded_resource_urls() -> list[str]:
 # -----------------------------------------------------------------------
 # Sidebar
 # -----------------------------------------------------------------------
+# -----------------------------------------------------------------------
+# Views — a lazy sidebar menu. Only the selected view's code runs each rerun,
+# so the app loads fast and no per-tab checkbox is needed. Each entry:
+#   (key, menu label, one-line write-up shown at the top of the view)
+# -----------------------------------------------------------------------
+VIEWS: list[tuple[str, str, str]] = [
+    ("summary",   "📋 Summary",            "Key fundamentals for your selected stocks — price, P/E, market cap, dividend, beta, 52-week range — with sector mix."),
+    ("live",      "⚡ Live / Day Trading",  "Intraday candles with VWAP, EMA, RSI & MACD, pivot support/resistance, and a Buy/Sell/Wait read. Auto-refreshes; Yahoo data is ~15 min delayed."),
+    ("elite",     "🏆 Elite Stocks",        "Screens the S&P 500 for elite growth, predictability and moat quality — plus top price gainers and index membership changes."),
+    ("targets",   "🎯 Price Targets",       "Prophet forecasts a price for each stock at +30 days, +180 days and +1 year, with the % move implied."),
+    ("buysignals","🛒 Buy Signals",         "A 0–100 composite buy score from six signals: seasonality, price-vs-low, momentum, Prophet upside, news and congressional flow."),
+    ("history",   "📊 Price History",       "Normalised return comparison and per-stock price charts over your chosen window, optionally overlaid with the auto-best forecast."),
+    ("prophet",   "🔮 Prophet Forecast",    "12-month Prophet forecast with confidence bands, plus a sentiment-enhanced 30-day variant."),
+    ("arima",     "📉 ARIMA Forecast",      "30-day ARIMA(5,1,2) forecast on log-prices with a momentum overlay and a 90% confidence interval."),
+    ("master",    "🧠 Master Predictor",    "ML predictor: XGBoost direction + ARIMA/Prophet magnitude + fundamentals → a blended price forecast."),
+    ("backtest",  "🔬 Backtest",            "Train/test accuracy of the forecast models — MAE, RMSE, MAPE and directional accuracy at a chosen cutoff."),
+    ("news",      "📰 News & Sentiment",    "VADER-scored recent headlines per stock (bullish / bearish / neutral) from Yahoo Finance."),
+    ("congress",  "🏛 Congress Trades",     "Congressional and insider buy/sell pressure from QuiverQuant (requires QUIVER_USERNAME / QUIVER_PASSWORD)."),
+    ("williams",  "📈 Williams Prediction", "Larry-Williams-inspired strategy: %R, accumulation/distribution, momentum breakouts and seasonality for high-conviction trades."),
+]
+_VIEW_LABEL = {k: lbl for k, lbl, _ in VIEWS}
+_VIEW_BLURB = {k: blurb for k, _, blurb in VIEWS}
+
+
+def view_header(key: str) -> None:
+    """Render the menu label as a heading + the view's write-up caption."""
+    st.markdown(f"### {_VIEW_LABEL[key]}")
+    st.caption(_VIEW_BLURB[key])
+
+
 with st.sidebar:
+    st.markdown(
+        "<div class='sp-brand'>📈 <span>Stock Prediction Pro</span></div>",
+        unsafe_allow_html=True,
+    )
+    # ── Primary navigation (lazy: only the chosen view runs) ──────────
+    st.markdown("<div class='sp-nav-title'>Menu</div>", unsafe_allow_html=True)
+    _view = st.radio(
+        "View",
+        [k for k, _, _ in VIEWS],
+        format_func=lambda k: _VIEW_LABEL[k],
+        label_visibility="collapsed",
+        key="active_view",
+    )
+    st.markdown("---")
+    st.markdown("<div class='sp-nav-title'>Appearance</div>", unsafe_allow_html=True)
+    st.selectbox(
+        "Theme",
+        ["Day", "Night", "Hybrid"],
+        key="sp_theme",
+        label_visibility="collapsed",
+        format_func=lambda t: {"Day": "☀️ Day", "Night": "🌙 Night", "Hybrid": "🌗 Hybrid"}[t],
+        help="Day = light · Night = dark · Hybrid = dark sidebar with a light workspace.",
+    )
+    st.markdown("---")
     st.header("Settings")
 
     # Category filter — the `# Header` comments in config.yaml become selectable
@@ -367,28 +661,20 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("Forecasting")
     st.caption("Heavy models are off by default for a fast load — tick to run them.")
-    run_prophet = st.checkbox("Prophet 12-Month", value=False)
-    run_prophet_sentiment = st.checkbox("Sentiment-Enhanced Prophet (30d)", value=False)
-    run_arima = st.checkbox("ARIMA 30-Day", value=False)
-    run_master = st.checkbox("🧠 Master Predictor (ML)", value=False)
+    run_prophet = st.checkbox("Prophet 12-Month", value=True)
+    run_prophet_sentiment = st.checkbox("Sentiment-Enhanced Prophet (30d)", value=True)
+    run_arima = st.checkbox("ARIMA 30-Day", value=True)
+    run_master = st.checkbox("🧠 Master Predictor (ML)", value=True)
     master_days = st.selectbox("Master Forecast Horizon", [60, 180], index=0, format_func=lambda x: f"{x} days") if run_master else 60
     st.markdown("---")
     st.subheader("Backtest")
     bt_model = st.radio("Model", ["ARIMA","Prophet","Both","Auto Best"], index=2)
     bt_cutoff = st.slider("Cutoff (days ago)", 60, 1825, 180, step=30)
-    run_backtest = st.checkbox("Run Backtest", value=False)
+    run_backtest = st.checkbox("Run Backtest", value=True)
     st.markdown("---")
-    st.subheader("⚡ Performance")
-    prewarm_all = st.checkbox(
-        "Pre-load all tabs in parallel",
-        value=True,
-        help=(
-            "Streamlit always runs tab code top-to-bottom, so without this each "
-            "tab triggers its own yfinance fetches when opened. Enabling this "
-            "runs every enabled tab's fetches in one parallel batch up front, "
-            "so once it finishes any tab opens instantly from cache."
-        ),
-    )
+    # Lazy menu navigation means only the open view fetches its own data, so the
+    # old "pre-load every tab up front" behaviour would only slow the first paint.
+    prewarm_all = False
     st.markdown("---")
     if st.button("Clear Cache & Refresh", width="stretch"):
         st.cache_data.clear()
@@ -413,28 +699,18 @@ if len(selected) > 10:
 # Validate symbols
 selected = validate_selected_symbols(selected)
 
+# Establish Yahoo's auth "crumb" once per session before any view fires its
+# parallel fetches. With the lazy menu (no prewarm) this is the single place
+# that warms it, preventing the "Invalid Crumb" 401s that otherwise make the
+# first parallel batch (e.g. Price Targets) come back empty.
+_warm_yf_crumb()
+
 MONTH_NAMES = ["","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
 
 # -----------------------------------------------------------------------
-# Tabs
+# Views render lazily below: each `if _view == "<key>":` block only runs when
+# that menu item is selected, so unopened views cost nothing.
 # -----------------------------------------------------------------------
-tabs = st.tabs([
-    "\U0001f4cb Summary",
-    "🏆 Elite Stocks",
-    "\U0001f3af Price Targets",
-    "\U0001f6d2 Buy Signals",
-    "\U0001f4ca Price History",
-    "\U0001f52e Prophet Forecast",
-    "\U0001f4c9 ARIMA Forecast",
-    "🧠 Master Predictor",
-    "\U0001f52c Backtest",
-    "\U0001f4f0 News & Sentiment",
-    "\U0001f3db Congress Trades",
-    "📈 Williams Prediction",
-])
-(tab_summary, tab_top_stocks, tab_targets, tab_buysignal, tab_history,
- tab_prophet, tab_arima, tab_master, tab_backtest, tab_news, tab_congress,
- tab_williams) = tabs
 
 
 # ======================================================================
@@ -469,6 +745,35 @@ def load_history(ticker: str, period: str) -> pd.DataFrame:
         return df
     except Exception:
         return pd.DataFrame()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_intraday(ticker: str, interval: str, period: str) -> pd.DataFrame:
+    """Intraday OHLCV for the Live view (short 60s cache so refreshes get fresh
+    bars). Index is converted to Eastern Time. Note: Yahoo intraday is ~15 min
+    delayed."""
+    try:
+        _, df = yf_history_safe(ticker, period=period, interval=interval)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        if df.index.tz is not None:
+            df.index = df.index.tz_convert("America/New_York").tz_localize(None)
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def prev_day_hlc(ticker: str) -> tuple | None:
+    """Prior completed session's (High, Low, Close) — used for pivot points."""
+    try:
+        _, d = yf_history_safe(ticker, period="5d", interval="1d")
+        if d is None or len(d) < 2:
+            return None
+        prev = d.iloc[-2]
+        return float(prev["High"]), float(prev["Low"]), float(prev["Close"])
+    except Exception:
+        return None
 
 
 @st.cache_data(ttl=43200, show_spinner=False)
@@ -1024,10 +1329,142 @@ if prewarm_all:
 
 
 # ======================================================================
+# VIEW - LIVE / DAY TRADING
+# ======================================================================
+if _view == "live":
+    try:
+        view_header("live")
+        from indicators import ema, macd, pivot_points, rsi, signal_summary, vwap
+
+        _mk = get_market_status()
+        _mk_txt = {
+            "Open": "🟢 Market is OPEN (regular hours)",
+            "Pre-Market": "🌅 Pre-market session",
+            "After-Hours": "🌆 After-hours session",
+            "Closed": f"🔴 Market closed — {_mk.get('reason') or _mk.get('holiday') or ''}",
+        }[_mk["session"]]
+        st.caption(f"{_mk_txt} · {_fmt_clock(_mk['now'].time())} {_mk['tz']}")
+
+        c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+        _live_opts = selected or list(STOCK_SYMBOLS)
+        lt = c1.selectbox("Ticker", _live_opts, key="live_ticker")
+        interval = c2.selectbox("Interval", ["1m", "5m", "15m"], index=1, key="live_interval")
+        period = c3.selectbox("Session", ["1d", "5d"], index=0, key="live_period")
+        refresh = c4.selectbox("Auto-refresh", ["Off", "15s", "30s", "60s"], index=2, key="live_refresh")
+        run_every = {"Off": None, "15s": 15, "30s": 30, "60s": 60}[refresh]
+
+        st.caption(
+            "⚠️ Educational only — not financial advice. Yahoo intraday data is "
+            "delayed ~15 min; add a real-time feed key for true live trading."
+        )
+
+        def _live_panel():
+            df = load_intraday(lt, interval, period)
+            if df is None or df.empty or "Close" not in df:
+                st.warning(
+                    "No intraday data right now — the market may be closed, this "
+                    "ticker may not stream, or Yahoo is rate-limiting. Try again shortly."
+                )
+                return
+
+            close = df["Close"].dropna()
+            vw = vwap(df)
+            ema9, ema20 = ema(close, 9), ema(close, 20)
+            r = rsi(close, 14)
+            macd_line, macd_sig, macd_hist = macd(close)
+            sig = signal_summary(df)
+            price = float(close.iloc[-1])
+            first = float(close.iloc[0])
+            chg = price - first
+            chg_pct = chg / first * 100 if first else 0.0
+
+            # ── Signal banner ────────────────────────────────────────
+            sig_cls = {"BUY": "sp-mk-open", "SELL": "sp-timer-fail", "WAIT": "sp-mk-closed"}[sig["label"]]
+            sig_icon = {"BUY": "🟢", "SELL": "🔴", "WAIT": "🟡"}[sig["label"]]
+            st.markdown(
+                f"<div class='sp-market' style='margin-bottom:10px'>"
+                f"<div class='sp-market-badge {sig_cls}' style='font-size:1.15rem'>"
+                f"{sig_icon} {sig['label']} "
+                f"<span class='sp-market-detail'>signal score {sig['score']:+d} · {lt} intraday</span></div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+            m = st.columns(5)
+            m[0].metric("Price", f"${price:,.2f}", f"{chg:+.2f} ({chg_pct:+.2f}%)")
+            last = sig.get("last", {})
+            if last.get("vwap") == last.get("vwap"):  # not NaN
+                m[1].metric("VWAP", f"${last['vwap']:,.2f}",
+                            f"{price - last['vwap']:+.2f} vs price")
+            m[2].metric("RSI(14)", f"{last.get('rsi', float('nan')):.0f}")
+            m[3].metric("EMA 9/20", f"${last.get('ema9', 0):.2f}",
+                        f"{last.get('ema9', 0) - last.get('ema20', 0):+.2f} vs EMA20")
+            m[4].metric("MACD hist", f"{last.get('macd_hist', 0):+.3f}")
+
+            # ── Candlestick + VWAP/EMA + pivots ──────────────────────
+            fig = go.Figure()
+            fig.add_trace(go.Candlestick(
+                x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+                name=lt, increasing_line_color=C_UP, decreasing_line_color=C_DOWN,
+            ))
+            fig.add_trace(go.Scatter(x=df.index, y=vw, name="VWAP",
+                                     line={"color": C_ACCENT, "width": 2, "dash": "dot"}))
+            fig.add_trace(go.Scatter(x=close.index, y=ema9, name="EMA 9",
+                                     line={"color": C_PRIMARY, "width": 1.5}))
+            fig.add_trace(go.Scatter(x=close.index, y=ema20, name="EMA 20",
+                                     line={"color": "#eb6834", "width": 1.5}))
+            hlc = prev_day_hlc(lt)
+            if hlc:
+                piv = pivot_points(*hlc)
+                for name, col in [("P", C_REF), ("R1", C_DOWN), ("S1", C_UP)]:
+                    fig.add_hline(y=piv[name], line_dash="dash", line_color=col,
+                                  opacity=0.5, annotation_text=name,
+                                  annotation_position="right")
+            fig.update_layout(height=460, template=CHART_TEMPLATE,
+                              xaxis_rangeslider_visible=False,
+                              title=f"{lt} — {interval} candles ({period})")
+            st.plotly_chart(fig, width="stretch")
+
+            # ── RSI & MACD panels ────────────────────────────────────
+            cc1, cc2 = st.columns(2)
+            fig_r = go.Figure(go.Scatter(x=r.index, y=r, name="RSI", line={"color": C_PRIMARY}))
+            fig_r.add_hline(y=70, line_dash="dash", line_color=C_DOWN, opacity=0.5)
+            fig_r.add_hline(y=30, line_dash="dash", line_color=C_UP, opacity=0.5)
+            fig_r.update_layout(height=240, template=CHART_TEMPLATE, title="RSI (14)",
+                                yaxis={"range": [0, 100]})
+            cc1.plotly_chart(fig_r, width="stretch")
+
+            fig_m = go.Figure()
+            fig_m.add_trace(go.Bar(x=macd_hist.index, y=macd_hist, name="Histogram",
+                                   marker_color=[C_UP if v >= 0 else C_DOWN for v in macd_hist]))
+            fig_m.add_trace(go.Scatter(x=macd_line.index, y=macd_line, name="MACD", line={"color": C_PRIMARY}))
+            fig_m.add_trace(go.Scatter(x=macd_sig.index, y=macd_sig, name="Signal", line={"color": "#eb6834"}))
+            fig_m.update_layout(height=240, template=CHART_TEMPLATE, title="MACD (12,26,9)")
+            cc2.plotly_chart(fig_m, width="stretch")
+
+            # ── Why this signal ──────────────────────────────────────
+            with st.expander("Why this signal?", expanded=True):
+                for reason in sig["reasons"]:
+                    st.markdown(f"- {reason}")
+                st.caption(
+                    "Composite of price-vs-VWAP, EMA9/20 trend, RSI momentum and MACD. "
+                    "Score ≥ +2 → BUY, ≤ −2 → SELL, otherwise WAIT."
+                )
+            st.caption(f"Updated {datetime.now().strftime('%H:%M:%S')} · refresh: {refresh}")
+
+        record_resource_urls(YAHOO_FINANCE_URL)
+        st.fragment(run_every=run_every)(_live_panel)()
+
+    except Exception as e:
+        st.error(f"Live / Day Trading error: {e}")
+
+
+# ======================================================================
 # TAB 1 - SUMMARY
 # ======================================================================
-with tab_summary:
+if _view == "summary":
     try:
+        view_header("summary")
         st.subheader("Key Financial Metrics")
         run_summary = st.checkbox("Run Summary", value=True, key="run_summary")
         if not run_summary:
@@ -1091,7 +1528,7 @@ with tab_summary:
                 ))
                 fig_sec.update_layout(
                     xaxis_title="Sector", yaxis_title="# Stocks",
-                    height=320, template="stockpro"
+                    height=320, template=CHART_TEMPLATE
                 )
                 st.plotly_chart(fig_sec, width="stretch")
 
@@ -1102,8 +1539,9 @@ with tab_summary:
 # ======================================================================
 # TAB 2 - TOP STOCKS
 # ======================================================================
-with tab_top_stocks:
+if _view == "elite":
     try:
+        view_header("elite")
         st.subheader("🏆 Elite Stocks")
         st.caption(
             "S&P 500 Elite workflow: efficiency filter → predictability test → institutional moat ranking. "
@@ -1197,7 +1635,7 @@ with tab_top_stocks:
                 key="elite_final_moat_weight",
             )
 
-        run_top_stocks = st.checkbox("Run S&P 500 Elite Top Stocks screen", value=False, key="run_top_stocks")
+        run_top_stocks = st.checkbox("Run S&P 500 Elite Top Stocks screen", value=True, key="run_top_stocks")
         if not run_top_stocks:
             st.info("Enable **Run S&P 500 Elite Top Stocks screen** above.")
         else:
@@ -1274,7 +1712,7 @@ with tab_top_stocks:
                         fig_top.update_layout(
                             title="Elite Top Stocks Final Ranking",
                             height=360,
-                            template="stockpro",
+                            template=CHART_TEMPLATE,
                             yaxis_title="Final Score",
                         )
                         st.plotly_chart(fig_top, width="stretch")
@@ -1377,7 +1815,7 @@ with tab_top_stocks:
         st.subheader("📈 Top 50 Price Gainers — Last 3 Years")
         st.caption("Stocks from the S&P 500 universe ranked by highest price increase over the past 3 years.")
 
-        run_gainers = st.checkbox("Run Top 50 Gainers", value=False, key="run_gainers_3y")
+        run_gainers = st.checkbox("Run Top 50 Gainers", value=True, key="run_gainers_3y")
         if not run_gainers:
             st.info("Enable **Run Top 50 Gainers** above.")
         else:
@@ -1414,7 +1852,7 @@ with tab_top_stocks:
         st.subheader("📈 Top 50 Price Gainers — Last 1 Year")
         st.caption("Stocks from the S&P 500 universe ranked by highest price increase over the past 1 year.")
 
-        run_gainers_1y = st.checkbox("Run Top 50 Gainers (1Y)", value=False, key="run_gainers_1y")
+        run_gainers_1y = st.checkbox("Run Top 50 Gainers (1Y)", value=True, key="run_gainers_1y")
         if not run_gainers_1y:
             st.info("Enable **Run Top 50 Gainers (1Y)** above.")
         else:
@@ -1477,7 +1915,7 @@ with tab_top_stocks:
                 ]
             return changes
 
-        run_changes = st.checkbox("Run S&P 500 Membership Changes", value=False, key="run_sp500_changes")
+        run_changes = st.checkbox("Run S&P 500 Membership Changes", value=True, key="run_sp500_changes")
         changes_df = pd.DataFrame()
         if run_changes:
             with st.spinner("Loading S&P 500 membership changes..."):
@@ -1664,11 +2102,12 @@ with tab_top_stocks:
 # ======================================================================
 # TAB 3 - PRICE TARGETS
 # ======================================================================
-with tab_targets:
+if _view == "targets":
     try:
+        view_header("targets")
         st.subheader("Prophet Price Targets")
         st.caption("Predicted prices at +30d, +180d, +1yr. Cached 1hr after first run.")
-        run_t = st.checkbox("Run Price Targets (Prophet)", value=False, key="run_targets")
+        run_t = st.checkbox("Run Price Targets (Prophet)", value=True, key="run_targets")
 
         if not run_t:
             st.info("Enable **Run Price Targets** above.")
@@ -1699,7 +2138,17 @@ with tab_targets:
                         })
 
                 if not tgt:
-                    st.error("No forecasts available. Run: pip install prophet")
+                    try:
+                        import prophet  # noqa: F401
+                        st.warning(
+                            "No forecasts came back for the selected stocks. This is "
+                            "usually a **data** issue, not Prophet: Yahoo may be "
+                            "rate-limiting (wait a minute and retry / Clear Cache), or "
+                            "the tickers are too new to have enough price history for a "
+                            "forecast. Try larger, established tickers (e.g. AAPL, QQQ)."
+                        )
+                    except ImportError:
+                        st.error("Prophet isn't installed. Run: `pip install prophet`")
                 else:
                     df_t = pd.DataFrame(tgt)
                     st.dataframe(
@@ -1747,7 +2196,7 @@ with tab_targets:
                                     annotation_text=str(yr), annotation_position="top"
                                 )
                             fig.update_layout(title=f"{t} \u2014 Price Targets", xaxis_title="Date",
-                                              yaxis_title="Price ($)", height=560, template="stockpro")
+                                              yaxis_title="Price ($)", height=560, template=CHART_TEMPLATE)
                             st.plotly_chart(fig, width="stretch")
                             c1, c2, c3, c4 = st.columns(4)
                             c1.metric("Current", f"${r['current']:.2f}")
@@ -1762,12 +2211,13 @@ with tab_targets:
 # ======================================================================
 # TAB 3 - BUY SIGNALS
 # ======================================================================
-with tab_buysignal:
+if _view == "buysignals":
     try:
+        view_header("buysignals")
         st.subheader("Buy Signal Analysis")
         st.caption("6 signals -> composite buy score (0-100). Cached 30min.")
 
-        run_buysignal = st.checkbox("Run Buy Signals", value=False, key="run_buysignal")
+        run_buysignal = st.checkbox("Run Buy Signals", value=True, key="run_buysignal")
         if not run_buysignal:
             st.info("Enable **Run Buy Signals** above.")
         else:
@@ -1901,7 +2351,7 @@ with tab_buysignal:
                                 fg.update_layout(
                                     title=f"{t} \u2014 Seasonal Profile",
                                     xaxis_title="Month", yaxis_title="% vs Avg",
-                                    height=280, template="stockpro",
+                                    height=280, template=CHART_TEMPLATE,
                                     yaxis={"ticksuffix": "%"}
                                 )
                                 st.plotly_chart(fg, width="stretch")
@@ -1913,8 +2363,9 @@ with tab_buysignal:
 # ======================================================================
 # TAB 4 - PRICE HISTORY
 # ======================================================================
-with tab_history:
+if _view == "history":
     try:
+        view_header("history")
         st.subheader(f"Price History ({period})")
         run_history = st.checkbox("Run Price History", value=True, key="run_history")
         if not run_history:
@@ -1937,7 +2388,7 @@ with tab_history:
                         fig_c.add_trace(go.Scatter(x=h.index, y=norm, mode="lines", name=t))
                 fig_c.add_hline(y=100, line_dash="dot", line_color="gray", line_width=1)
                 fig_c.update_layout(xaxis_title="Date", yaxis_title="Index",
-                                     height=380, template="stockpro")
+                                     height=380, template=CHART_TEMPLATE)
                 st.plotly_chart(fig_c, width="stretch")
 
                 st.markdown("---")
@@ -2041,7 +2492,7 @@ with tab_history:
                         title=title,
                         yaxis2={"overlaying": "y", "side": "right", "showgrid": False},
                         height=380,
-                        template="stockpro",
+                        template=CHART_TEMPLATE,
                         legend={"x": 1.01, "y": 0.72, "xanchor": "left", "yanchor": "top"},
                         margin={"r": 190},
                         xaxis_rangeslider_visible=False,
@@ -2061,8 +2512,9 @@ with tab_history:
 # ======================================================================
 # TAB 5 - PROPHET FORECAST
 # ======================================================================
-with tab_prophet:
+if _view == "prophet":
     try:
+        view_header("prophet")
         st.subheader("12-Month Prophet Forecast")
         if not run_prophet:
             st.info("Enable **Prophet 12-Month** in the sidebar.")
@@ -2168,7 +2620,7 @@ with tab_prophet:
                         fig.update_layout(title=f"{t} \u2014 Prophet 12-Month",
                                           xaxis_title="Date", yaxis_title="Price ($)",
                                           xaxis_range=[rec["ds"].min(), fcf["ds"].max() + pd.Timedelta(days=10)],
-                                          height=620, template="stockpro",
+                                          height=620, template=CHART_TEMPLATE,
                                           legend={"x": 1.01, "y": 1.0, "xanchor": "left", "yanchor": "top"},
                                           margin={"r": 180})
                         st.plotly_chart(fig, width="stretch")
@@ -2231,7 +2683,7 @@ with tab_prophet:
                     fig.update_layout(
                         title=f"{t} | {sd} ({res['sentiment_score']:+.3f}) | Adj:{res['adjustment_pct']:+.1f}%",
                         xaxis_title="Date", yaxis_title="Price ($)",
-                        height=400, template="stockpro"
+                        height=400, template=CHART_TEMPLATE
                     )
                     st.plotly_chart(fig, width="stretch")
                     c1, c2, c3, c4, c5 = st.columns(5)
@@ -2256,8 +2708,9 @@ with tab_prophet:
 # ======================================================================
 # TAB 6 - ARIMA FORECAST
 # ======================================================================
-with tab_arima:
+if _view == "arima":
     try:
+        view_header("arima")
         st.subheader("30-Day ARIMA Forecast")
         st.caption("ARIMA(5,1,0) with 90% confidence intervals. Cached 1hr.")
         if not run_arima:
@@ -2307,7 +2760,7 @@ with tab_arima:
                                                   line={"color": "firebrick", "dash": "dash", "width": 2}))
                         fig.update_layout(title=f"{t} \u2014 ARIMA 30-Day",
                                           xaxis_title="Date", yaxis_title="Price ($)",
-                                          height=380, template="stockpro")
+                                          height=380, template=CHART_TEMPLATE)
                         st.plotly_chart(fig, width="stretch")
                         c1, c2, c3 = st.columns(3)
                         c1.metric("Current", f"${cur:.2f}")
@@ -2328,8 +2781,9 @@ with tab_arima:
 # ======================================================================
 # TAB 7 - MASTER PREDICTOR (ML)
 # ======================================================================
-with tab_master:
+if _view == "master":
     try:
+        view_header("master")
         st.subheader("🧠 Master Predictor — ML-Powered Forecast")
         st.caption(
             "XGBoost direction classifier (65+ features) × ARIMA+Prophet magnitude | "
@@ -2412,7 +2866,7 @@ with tab_master:
                             fig.update_layout(
                                 title=f"{t} — Master Predictor {master_days}-Day Forecast",
                                 xaxis_title="Date", yaxis_title="Price ($)",
-                                height=380, template="stockpro"
+                                height=380, template=CHART_TEMPLATE
                             )
                             st.plotly_chart(fig, width="stretch")
 
@@ -2463,8 +2917,9 @@ with tab_master:
 # ======================================================================
 # TAB 8 - BACKTEST
 # ======================================================================
-with tab_backtest:
+if _view == "backtest":
     try:
+        view_header("backtest")
         st.subheader("Prediction Accuracy Backtester")
         st.markdown(
             f"Train on data before **{bt_cutoff} days ago** -> forecast 30 business days "
@@ -2608,7 +3063,7 @@ with tab_backtest:
                             fig.update_layout(
                                 title=f"{tk} Backtest",
                                 xaxis_title="Date", yaxis_title="Price ($)",
-                                height=360, template="stockpro"
+                                height=360, template=CHART_TEMPLATE
                             )
                             st.plotly_chart(fig, width="stretch")
                             if mx:
@@ -2623,11 +3078,12 @@ with tab_backtest:
 # ======================================================================
 # TAB 8 - NEWS & SENTIMENT
 # ======================================================================
-with tab_news:
+if _view == "news":
     try:
+        view_header("news")
         st.subheader("News Sentiment Analysis")
         st.caption("VADER scores: -1=very bearish, +1=very bullish. Source: Yahoo Finance. Cached 30min.")
-        run_news = st.checkbox("Run News & Sentiment", value=False, key="run_news")
+        run_news = st.checkbox("Run News & Sentiment", value=True, key="run_news")
         if not run_news:
             st.info("Enable **Run News & Sentiment** above.")
         else:
@@ -2658,7 +3114,7 @@ with tab_news:
                     fig_s2.add_hline(y=0.05, line_dash="dash", line_color="green", annotation_text="Bullish")
                     fig_s2.add_hline(y=-0.05, line_dash="dash", line_color="red", annotation_text="Bearish")
                     fig_s2.update_layout(title="Avg Sentiment by Stock",
-                                          yaxis={"range": [-1, 1]}, height=320, template="stockpro")
+                                          yaxis={"range": [-1, 1]}, height=320, template=CHART_TEMPLATE)
                     st.plotly_chart(fig_s2, width="stretch")
 
                 st.subheader("Individual News")
@@ -2687,11 +3143,12 @@ with tab_news:
 # ======================================================================
 # TAB 9 - CONGRESS TRADES
 # ======================================================================
-with tab_congress:
+if _view == "congress":
     try:
+        view_header("congress")
         st.subheader("Congressional Stock Trades")
         st.caption("Live from QuiverQuant \u2014 US House & Senate disclosure filings. Cached 30min.")
-        run_congress = st.checkbox("Run Congress & Insider Trades", value=False, key="run_congress")
+        run_congress = st.checkbox("Run Congress & Insider Trades", value=True, key="run_congress")
         if not run_congress:
             st.info("Enable **Run Congress & Insider Trades** above. (Requires QUIVER_USERNAME / QUIVER_PASSWORD.)")
         else:
@@ -2748,7 +3205,7 @@ with tab_congress:
                     fig_cg.update_layout(
                         barmode="group",
                         title=f"Congressional Buys vs Sells (last {db}d)",
-                        height=320, template="stockpro"
+                        height=320, template=CHART_TEMPLATE
                     )
                     st.plotly_chart(fig_cg, width="stretch")
 
@@ -2855,7 +3312,7 @@ with tab_congress:
                         barmode="group",
                         title=f"Insider Buys vs Sells (last {db}d)",
                         height=320,
-                        template="stockpro",
+                        template=CHART_TEMPLATE,
                     )
                     st.plotly_chart(fig_insider, width="stretch")
 
@@ -2871,7 +3328,7 @@ with tab_congress:
                             barmode="group",
                             title=f"Estimated Insider Buy vs Sell Value (last {db}d)",
                             height=320,
-                            template="stockpro",
+                            template=CHART_TEMPLATE,
                             yaxis_title="Estimated $ Value",
                         )
                         st.plotly_chart(fig_insider_value, width="stretch")
@@ -2921,8 +3378,9 @@ with tab_congress:
 # ======================================================================
 # TAB: Williams Prediction
 # ======================================================================
-with tab_williams:
+if _view == "williams":
     try:
+        view_header("williams")
         st.subheader("📈 Williams Prediction — $10K → $1M Strategy")
         st.caption(
             "Inspired by **Larry Williams'** 1987 World Cup Championship strategy. "
@@ -2930,7 +3388,7 @@ with tab_williams:
             "seasonality cycles, and sentiment extremes to find high-conviction trades."
         )
 
-        run_williams = st.checkbox("Run Williams Analysis", value=False, key="run_williams")
+        run_williams = st.checkbox("Run Williams Analysis", value=True, key="run_williams")
         if not run_williams:
             st.info("Enable **Run Williams Analysis** above.")
         else:
@@ -3027,7 +3485,7 @@ with tab_williams:
                             marker_color=colors[idx % len(colors)]
                         ))
                     fig_brk.update_layout(
-                        barmode="group", height=420, template="stockpro",
+                        barmode="group", height=420, template=CHART_TEMPLATE,
                         yaxis_title="Component Score", xaxis_title="Ticker",
                         legend={"orientation": "h", "y": 1.12}
                     )
@@ -3089,7 +3547,7 @@ with tab_williams:
                                 x=ad_s.index, y=ad_s.values, mode="lines",
                                 line={"color": C_UP, "width": 1.5}, name="A/D Line"
                             ), row=2, col=1)
-                            fig_w.update_layout(height=520, template="stockpro",
+                            fig_w.update_layout(height=520, template=CHART_TEMPLATE,
                                                 showlegend=False)
                             st.plotly_chart(fig_w, width="stretch")
 
@@ -3108,7 +3566,7 @@ with tab_williams:
                                 ))
                                 fig_seas.update_layout(
                                     title="Monthly Seasonality (avg return %)",
-                                    height=320, template="stockpro",
+                                    height=320, template=CHART_TEMPLATE,
                                     yaxis_title="Avg Return %"
                                 )
                                 st.plotly_chart(fig_seas, width="stretch")
@@ -3184,7 +3642,7 @@ with tab_williams:
                     fig_eq.update_layout(
                         title="Equity Curve — Williams Compounding Strategy",
                         xaxis_title="Month", yaxis_title="Portfolio Value ($)",
-                        height=480, template="stockpro",
+                        height=480, template=CHART_TEMPLATE,
                         yaxis_type="log",
                     )
                     st.plotly_chart(fig_eq, width="stretch")
